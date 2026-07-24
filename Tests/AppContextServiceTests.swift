@@ -69,6 +69,7 @@ private final class FakeRealtimeWebSocket: RealtimeWebSocketTransport, @unchecke
     private var cancelCountStorage = 0
     private var sendFailures: [String: Error] = [:]
     var holdSendCompletions = false
+    var preserveReceiveWaitersOnCancel = false
 
     func resume() {}
 
@@ -140,8 +141,13 @@ private final class FakeRealtimeWebSocket: RealtimeWebSocketTransport, @unchecke
     func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
         lock.lock()
         cancelCountStorage += 1
-        let waiters = receiveWaiters
-        receiveWaiters.removeAll()
+        let waiters: [CheckedContinuation<URLSessionWebSocketTask.Message, Error>]
+        if preserveReceiveWaitersOnCancel {
+            waiters = []
+        } else {
+            waiters = receiveWaiters
+            receiveWaiters.removeAll()
+        }
         lock.unlock()
         for waiter in waiters {
             waiter.resume(throwing: CancellationError())
@@ -158,6 +164,13 @@ private final class FakeRealtimeWebSocket: RealtimeWebSocketTransport, @unchecke
     var cancelCount: Int {
         lock.lock()
         let count = cancelCountStorage
+        lock.unlock()
+        return count
+    }
+
+    var receiveWaiterCount: Int {
+        lock.lock()
+        let count = receiveWaiters.count
         lock.unlock()
         return count
     }
@@ -209,6 +222,7 @@ struct AppContextServiceTests {
         testRealtimeEndpointProductionDelegation()
         await testRealtimeServiceRejectsSecondWaiterAndWrongItem()
         await testRealtimeTimeoutClosesBeforeFallbackAndFencesLateEvents()
+        await testRealtimeTaskCancellationNeverFallsBack()
         await testRealtimeSendFailuresPropagate()
         await testRealtimeOutboundQueueIsOrderedAndBounded()
         print("AppContextServiceTests passed")
@@ -337,6 +351,7 @@ struct AppContextServiceTests {
 
     private static func testRealtimeTimeoutClosesBeforeFallbackAndFencesLateEvents() async {
         let socket = FakeRealtimeWebSocket()
+        socket.preserveReceiveWaitersOnCancel = true
         let scheduler = ManualRealtimeTimeoutScheduler()
         let service = makeRealtimeService(
             socket: socket,
@@ -366,7 +381,9 @@ struct AppContextServiceTests {
             )
         }
         await waitUntil {
-            scheduler.count >= 3 && socket.sentOperations.contains("input_audio_buffer.commit")
+            scheduler.count >= 3
+                && socket.sentOperations.contains("input_audio_buffer.commit")
+                && socket.receiveWaiterCount == 1
         }
         scheduler.fire(delay: 0.25)
 
@@ -391,6 +408,39 @@ struct AppContextServiceTests {
         } catch {
             fatalError("Unexpected restart error: \(error)")
         }
+    }
+
+    private static func testRealtimeTaskCancellationNeverFallsBack() async {
+        let socket = FakeRealtimeWebSocket()
+        let service = makeRealtimeService(
+            socket: socket,
+            scheduler: ManualRealtimeTimeoutScheduler()
+        )
+        let fileFallbackCount = LockedTestCounter()
+        try! service.start()
+
+        let resultTask = Task {
+            try await RealtimeFallbackCoordinator.resolve(
+                realtime: { try await service.commitAndAwaitFinal() },
+                closeRealtime: { service.cancel() },
+                fileFallback: {
+                    fileFallbackCount.increment()
+                    return "must not run"
+                }
+            )
+        }
+        await waitUntil { socket.sentOperations.contains("input_audio_buffer.commit") }
+        resultTask.cancel()
+
+        do {
+            _ = try await resultTask.value
+            fatalError("Canceled realtime task returned a value")
+        } catch is CancellationError {
+        } catch {
+            fatalError("Canceled realtime task returned the wrong error: \(error)")
+        }
+        expect(socket.cancelCount == 1, "Canceled realtime socket was not closed exactly once")
+        expect(fileFallbackCount.value == 0, "Cancellation incorrectly started file fallback")
     }
 
     private static func testRealtimeSendFailuresPropagate() async {
