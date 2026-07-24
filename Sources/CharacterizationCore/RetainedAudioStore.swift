@@ -21,13 +21,13 @@ enum RetainedAudioStoreError: LocalizedError {
     }
 }
 
-struct RetainedAudioCopyError: LocalizedError {
-    let copyError: Error
+struct RetainedAudioFileWriteError: LocalizedError {
+    let writeError: Error
     let cleanupError: Error
 
     var errorDescription: String? {
-        "Retained audio copy failed: \(copyError.localizedDescription). "
-            + "Partial-copy cleanup also failed: \(cleanupError.localizedDescription)"
+        "Retained audio file write failed: \(writeError.localizedDescription). "
+            + "Partial-file cleanup also failed: \(cleanupError.localizedDescription)"
     }
 }
 
@@ -122,14 +122,6 @@ enum RetainedAudioStore {
             try pinnedDirectory.writeNewRegularFile(named: fileName, data: audioData)
             return (fileName, destinationURL)
         } catch {
-            do {
-                let pinnedDirectory = try PinnedDirectory(url: directory)
-                if try pinnedDirectory.entryKind(fileName) == .regular {
-                    try pinnedDirectory.removeRegularFile(named: fileName)
-                }
-            } catch let cleanupError {
-                throw RetainedAudioCopyError(copyError: error, cleanupError: cleanupError)
-            }
             throw error
         }
     }
@@ -409,10 +401,21 @@ private final class PinnedDirectory {
             try handle.write(contentsOf: data)
             try handle.synchronize()
             try handle.close()
-        } catch {
+        } catch let writeError {
             try? handle.close()
-            _ = Darwin.unlinkat(descriptor, name, 0)
-            throw error
+            guard Darwin.unlinkat(descriptor, name, 0) == 0 else {
+                throw RetainedAudioFileWriteError(
+                    writeError: writeError,
+                    cleanupError: Self.posixError()
+                )
+            }
+            guard try entryKind(name) == nil else {
+                throw RetainedAudioFileWriteError(
+                    writeError: writeError,
+                    cleanupError: RetainedAudioStoreError.removalNotVerified(name)
+                )
+            }
+            throw writeError
         }
     }
 
