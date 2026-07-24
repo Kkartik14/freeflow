@@ -78,9 +78,19 @@ struct RecordingLifecycle: Sendable {
     }
 
     mutating func requestStop(_ session: RecordingSessionID) -> FinishDecision {
-        guard phase == .recording(session) else { return .none }
-        phase = .finishing(session, .retain)
-        return .finish(.retain)
+        switch phase {
+        case .startReserved(session):
+            phase = .idle
+            return .cancelReserved
+        case .starting(session):
+            phase = .finishing(session, .discard)
+            return .finish(.discard)
+        case .recording(session):
+            phase = .finishing(session, .retain)
+            return .finish(.retain)
+        default:
+            return .none
+        }
     }
 
     mutating func requestCancel(_ session: RecordingSessionID) -> FinishDecision {

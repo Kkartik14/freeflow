@@ -612,6 +612,8 @@ final class AppState: ObservableObject, @unchecked Sendable {
     private var pendingShortcutStartTask: Task<Void, Never>?
     private var pendingShortcutStartMode: RecordingTriggerMode?
     private var realtimeService: RealtimeTranscriptionService?
+    private var activeTranscriptionGeneration: UUID?
+    private var transcribingRecordingSessionID: RecordingSessionID?
     private var automaticTerminationDisabled = false
     private var activeAudioInterruption: OutputMuteSnapshot?
     private var pendingOverlayDismissToken: UUID?
@@ -1849,6 +1851,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
     private func cancelTranscription() {
         guard isTranscribing else { return }
 
+        activeTranscriptionGeneration = nil
         transcriptionTask?.cancel()
         transcriptionTask = nil
         contextCaptureTask?.cancel()
@@ -1863,6 +1866,10 @@ final class AppState: ObservableObject, @unchecked Sendable {
         debugStatusMessage = "Cancelled"
         statusText = "Cancelled"
         overlayManager.dismiss()
+        if let sessionID = transcribingRecordingSessionID {
+            transcribingRecordingSessionID = nil
+            audioRecorder.cancelRecording(sessionID: sessionID)
+        }
         audioRecorder.cleanup()
         if let transcribingAudioFileName {
             Self.deleteAudioFile(transcribingAudioFileName)
@@ -2657,6 +2664,9 @@ final class AppState: ObservableObject, @unchecked Sendable {
     private func stopAndTranscribe() {
         guard let recordingSessionID = activeAudioRecordingSessionID else { return }
         activeAudioRecordingSessionID = nil
+        let transcriptionGeneration = UUID()
+        activeTranscriptionGeneration = transcriptionGeneration
+        transcribingRecordingSessionID = recordingSessionID
         cancelPendingShortcutStart()
         cancelRecordingInitializationTimer()
         shortcutSessionController.reset()
@@ -2688,8 +2698,12 @@ final class AppState: ObservableObject, @unchecked Sendable {
         overlayManager.showTranscribing()
         guard audioRecorder.stopRecording(sessionID: recordingSessionID, completion: { [weak self] fileURL in
             guard let self else { return }
+            guard self.activeTranscriptionGeneration == transcriptionGeneration else { return }
+            self.transcribingRecordingSessionID = nil
             guard let fileURL else {
+                self.activeTranscriptionGeneration = nil
                 self.isTranscribing = false
+                self.tearDownRealtimeService()
                 self.audioRecorder.cleanup()
                 self.endCriticalDictationActivity()
                 self.errorMessage = "No audio recorded"
@@ -2787,7 +2801,8 @@ final class AppState: ObservableObject, @unchecked Sendable {
                     try Task.checkCancellation()
 
                     await MainActor.run {
-                        guard self.isTranscribing else { return }
+                        guard self.activeTranscriptionGeneration == transcriptionGeneration,
+                              self.isTranscribing else { return }
                         self.lastContextSummary = appContext.contextSummary
                         self.lastContextScreenshotDataURL = appContext.screenshotDataURL
                         self.lastContextScreenshotStatus = appContext.screenshotError
@@ -2818,6 +2833,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
                             audioFileName: savedAudioFile?.fileName
                         )
                         self.transcriptionTask = nil
+                        self.activeTranscriptionGeneration = nil
                         self.transcribingAudioFileName = nil
                         self.lastTranscript = trimmedFinalTranscript
                         self.isTranscribing = false
@@ -2888,8 +2904,10 @@ final class AppState: ObservableObject, @unchecked Sendable {
                         resolvedContext = self.fallbackContextAtStop()
                     }
                     await MainActor.run {
-                        guard self.isTranscribing else { return }
+                        guard self.activeTranscriptionGeneration == transcriptionGeneration,
+                              self.isTranscribing else { return }
                         self.transcriptionTask = nil
+                        self.activeTranscriptionGeneration = nil
                         self.transcribingAudioFileName = nil
                         let userFacingErrorMessage = self.formattedTranscriptionError(error)
                         self.errorMessage = userFacingErrorMessage
@@ -2921,7 +2939,10 @@ final class AppState: ObservableObject, @unchecked Sendable {
                 }
             }
         }) else {
+            activeTranscriptionGeneration = nil
+            transcribingRecordingSessionID = nil
             isTranscribing = false
+            tearDownRealtimeService()
             endCriticalDictationActivity()
             errorMessage = "Recording was no longer active."
             statusText = "Error"

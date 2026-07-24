@@ -33,6 +33,25 @@ enum TemporaryAudioFileRemoval {
                 && standardized.pathExtension.lowercased() == "wav"
         }
     }
+
+    static func staleProcessDirectories(
+        in rootDirectory: URL,
+        candidates: [URL],
+        canAcquireExclusiveOwnership: (URL) -> Bool
+    ) -> [URL] {
+        let root = rootDirectory.standardizedFileURL
+        return candidates.filter { candidate in
+            let standardized = candidate.standardizedFileURL
+            guard standardized.deletingLastPathComponent() == root else { return false }
+            let components = standardized.lastPathComponent.split(separator: "-", maxSplits: 2)
+            guard components.count == 3,
+                  components[0] == "process",
+                  Int32(components[1]) != nil else {
+                return false
+            }
+            return canAcquireExclusiveOwnership(standardized)
+        }
+    }
 }
 
 struct TemporaryAudioFileLease {

@@ -297,6 +297,54 @@ final class TemporaryAudioFileLeaseTests: XCTestCase {
             [directory.appendingPathComponent("recording-old.wav")]
         )
     }
+
+    func testReconciliationSelectsOnlyExclusivelyLockableOwnedProcessDirectories() {
+        let root = URL(fileURLWithPath: "/tmp/freeflow", isDirectory: true)
+        let live = root.appendingPathComponent("process-42-live", isDirectory: true)
+        let dead = root.appendingPathComponent("process-77-dead", isDirectory: true)
+        let reusedCurrentPID = root.appendingPathComponent("process-99-old", isDirectory: true)
+        let malformed = root.appendingPathComponent("recordings", isDirectory: true)
+
+        XCTAssertEqual(
+            TemporaryAudioFileRemoval.staleProcessDirectories(
+                in: root,
+                candidates: [live, dead, reusedCurrentPID, malformed],
+                canAcquireExclusiveOwnership: { $0 != live }
+            ),
+            [dead, reusedCurrentPID]
+        )
+    }
+
+    func testReconciliationActuallyDeletesOwnedWAVAndPreservesForeignFile() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("freeflow-reconcile-\(UUID().uuidString)", isDirectory: true)
+        let processDirectory = root.appendingPathComponent("process-77-dead", isDirectory: true)
+        try FileManager.default.createDirectory(at: processDirectory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let ownedWAV = processDirectory.appendingPathComponent("recording-old.wav")
+        let foreignFile = processDirectory.appendingPathComponent("keep.txt")
+        XCTAssertTrue(FileManager.default.createFile(atPath: ownedWAV.path, contents: Data("wav".utf8)))
+        XCTAssertTrue(FileManager.default.createFile(atPath: foreignFile.path, contents: Data("keep".utf8)))
+
+        let candidates = try FileManager.default.contentsOfDirectory(
+            at: processDirectory,
+            includingPropertiesForKeys: nil
+        )
+        for url in TemporaryAudioFileRemoval.ownedRecordingURLs(
+            in: processDirectory,
+            candidates: candidates
+        ) {
+            try TemporaryAudioFileRemoval.removeAndVerify(
+                url,
+                fileExists: { FileManager.default.fileExists(atPath: $0.path) },
+                removeItem: { try FileManager.default.removeItem(at: $0) }
+            )
+        }
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: ownedWAV.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: foreignFile.path))
+    }
 }
 
 final class RecordingLifecycleTests: XCTestCase {
@@ -328,6 +376,24 @@ final class RecordingLifecycleTests: XCTestCase {
         XCTAssertEqual(lifecycle.requestCancel(session), .finish(.discard))
         XCTAssertEqual(lifecycle.didStart(session), .stopAndDiscard)
         XCTAssertEqual(lifecycle.dispositionForFinalization(session), .discard)
+    }
+
+    func testStopBeforeDelayedStartInvalidatesReservation() throws {
+        var lifecycle = RecordingLifecycle()
+        let session = try XCTUnwrap(lifecycle.reserveStart())
+
+        XCTAssertEqual(lifecycle.requestStop(session), .cancelReserved)
+        XCTAssertEqual(lifecycle.beginStart(session), .ignore)
+        XCTAssertEqual(lifecycle.phase, .idle)
+    }
+
+    func testStopDuringDriverStartupMakesLateStartDiscard() throws {
+        var lifecycle = RecordingLifecycle()
+        let session = try XCTUnwrap(lifecycle.reserveStart())
+        XCTAssertEqual(lifecycle.beginStart(session), .begin)
+
+        XCTAssertEqual(lifecycle.requestStop(session), .finish(.discard))
+        XCTAssertEqual(lifecycle.didStart(session), .stopAndDiscard)
     }
 
     func testStopIsAcceptedExactlyOnce() throws {
@@ -525,6 +591,57 @@ final class AudioBufferWatchdogPolicyTests: XCTestCase {
                 maximumInterruptionDuration: 10
             ),
             .fail
+        )
+    }
+}
+
+final class TransientPresentationGateTests: XCTestCase {
+    func testInvalidatedTimeoutCannotAffectLaterPresentation() {
+        var gate = TransientPresentationGate()
+        let old = gate.begin()
+        gate.invalidate()
+        let current = gate.begin()
+
+        XCTAssertFalse(gate.consume(old))
+        XCTAssertTrue(gate.consume(current))
+        XCTAssertFalse(gate.consume(current))
+    }
+}
+
+final class SetupWindowLifecyclePolicyTests: XCTestCase {
+    func testFirstRunCloseStaysIncompleteAndReopensOnDockActivation() {
+        XCTAssertEqual(
+            SetupWindowLifecyclePolicy.closeAction(
+                wasCompletedBeforePresentation: false,
+                isCompletedNow: false
+            ),
+            .leaveIncomplete
+        )
+        XCTAssertTrue(
+            SetupWindowLifecyclePolicy.shouldOpenOnReopen(
+                hasCompletedSetup: false,
+                hasVisibleWindows: false
+            )
+        )
+    }
+
+    func testRerunCloseRestoresPreviousCompletedState() {
+        XCTAssertEqual(
+            SetupWindowLifecyclePolicy.closeAction(
+                wasCompletedBeforePresentation: true,
+                isCompletedNow: false
+            ),
+            .restoreCompletedState
+        )
+    }
+
+    func testCompletedWizardCloseNeedsNoRestoration() {
+        XCTAssertEqual(
+            SetupWindowLifecyclePolicy.closeAction(
+                wasCompletedBeforePresentation: true,
+                isCompletedNow: true
+            ),
+            .none
         )
     }
 }

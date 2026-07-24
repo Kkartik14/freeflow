@@ -4,6 +4,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     let appState = AppState()
     var setupWindow: NSWindow?
     private var settingsWindow: NSWindow?
+    private var setupWindowCloseObserver: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NetworkMonitor.shared.start()
@@ -38,7 +39,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        guard appState.hasCompletedSetup else { return true }
+        guard appState.hasCompletedSetup else {
+            if SetupWindowLifecyclePolicy.shouldOpenOnReopen(
+                hasCompletedSetup: appState.hasCompletedSetup,
+                hasVisibleWindows: flag
+            ) {
+                showSetupWindow()
+            }
+            return true
+        }
         if !flag {
             showSettingsWindow()
         }
@@ -58,27 +67,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         appState.hasCompletedSetup = false
         appState.stopAccessibilityPolling()
         appState.stopHotkeyMonitoring()
-        showSetupWindow()
-
-        // Restore prior state if the user closes the wizard without completing.
-        // completeSetup() flips hasCompletedSetup back to true before window.close(),
-        // so the !hasCompletedSetup check below correctly skips the restore there.
-        if wasCompleted, let window = setupWindow {
-            NotificationCenter.default.addObserver(
-                forName: NSWindow.willCloseNotification,
-                object: window,
-                queue: .main
-            ) { [weak self] _ in
-                guard let self = self else { return }
-                if !self.appState.hasCompletedSetup {
-                    self.appState.hasCompletedSetup = true
-                    self.appState.startHotkeyMonitoring()
-                    self.appState.startAccessibilityPolling()
-                    NSApp.setActivationPolicy(.accessory)
-                }
-                self.setupWindow = nil
-            }
-        }
+        showSetupWindow(restoreCompletedStateOnClose: wasCompleted)
     }
 
     @objc private func handleShowSettings() {
@@ -135,8 +124,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
 
-    func showSetupWindow() {
+    func showSetupWindow(restoreCompletedStateOnClose: Bool = false) {
         NSApp.setActivationPolicy(.regular)
+
+        if let setupWindow, setupWindow.isVisible {
+            setupWindow.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
 
         let setupView = SetupView(onComplete: { [weak self] in
             self?.completeSetup()
@@ -159,6 +154,31 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         window.isReleasedWhenClosed = false
 
         self.setupWindow = window
+        if let setupWindowCloseObserver {
+            NotificationCenter.default.removeObserver(setupWindowCloseObserver)
+        }
+        setupWindowCloseObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: window,
+            queue: .main
+        ) { [weak self, weak window] _ in
+            guard let self, self.setupWindow === window else { return }
+            let action = SetupWindowLifecyclePolicy.closeAction(
+                wasCompletedBeforePresentation: restoreCompletedStateOnClose,
+                isCompletedNow: self.appState.hasCompletedSetup
+            )
+            if action == .restoreCompletedState {
+                self.appState.hasCompletedSetup = true
+                self.appState.startHotkeyMonitoring()
+                self.appState.startAccessibilityPolling()
+                NSApp.setActivationPolicy(.accessory)
+            }
+            self.setupWindow = nil
+            if let observer = self.setupWindowCloseObserver {
+                NotificationCenter.default.removeObserver(observer)
+                self.setupWindowCloseObserver = nil
+            }
+        }
         NSApp.activate(ignoringOtherApps: true)
     }
 

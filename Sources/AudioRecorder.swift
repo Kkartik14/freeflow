@@ -1,5 +1,6 @@
 import AVFoundation
 import CoreMedia
+import Darwin
 import Foundation
 import os.log
 
@@ -72,35 +73,89 @@ enum AudioRecorderError: LocalizedError {
 }
 
 final class AudioRecorder: NSObject, ObservableObject, AVCaptureAudioDataOutputSampleBufferDelegate {
-    private static let temporaryRecordingDirectory: URL = {
-        let directory = FileManager.default.temporaryDirectory
+    private static let temporaryRecordingWorkspace: (directory: URL, lockFileDescriptor: Int32) = {
+        func acquireExclusiveLock(for directory: URL) -> Int32? {
+            let lockURL = directory.appendingPathComponent(".owner.lock")
+            let descriptor = open(
+                lockURL.path,
+                O_CREAT | O_RDWR | O_CLOEXEC,
+                S_IRUSR | S_IWUSR
+            )
+            guard descriptor >= 0 else { return nil }
+            guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
+                close(descriptor)
+                return nil
+            }
+            return descriptor
+        }
+
+        let bundleComponent = Bundle.main.bundleIdentifier ?? "com.zachlatta.freeflow"
+        let rootDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("com.zachlatta.freeflow", isDirectory: true)
+            .appendingPathComponent(bundleComponent, isDirectory: true)
             .appendingPathComponent("recordings", isDirectory: true)
         try? FileManager.default.createDirectory(
-            at: directory,
+            at: rootDirectory,
             withIntermediateDirectories: true
         )
-        let candidates = (try? FileManager.default.contentsOfDirectory(
-            at: directory,
+        let processDirectories = (try? FileManager.default.contentsOfDirectory(
+            at: rootDirectory,
             includingPropertiesForKeys: nil,
             options: [.skipsHiddenFiles]
         )) ?? []
-        for staleURL in TemporaryAudioFileRemoval.ownedRecordingURLs(
-            in: directory,
-            candidates: candidates
-        ) {
-            do {
-                try TemporaryAudioFileRemoval.removeAndVerify(
-                    staleURL,
-                    fileExists: { FileManager.default.fileExists(atPath: $0.path) },
-                    removeItem: { try FileManager.default.removeItem(at: $0) }
-                )
-            } catch {
-                os_log(.error, log: recordingLog, "failed to reconcile stale recording: %{public}@", error.localizedDescription)
+        let staleDirectories = TemporaryAudioFileRemoval.staleProcessDirectories(
+            in: rootDirectory,
+            candidates: processDirectories,
+            canAcquireExclusiveOwnership: { directory in
+                guard let descriptor = acquireExclusiveLock(for: directory) else {
+                    return false
+                }
+                flock(descriptor, LOCK_UN)
+                close(descriptor)
+                return true
             }
+        )
+        for staleDirectory in staleDirectories {
+            let candidates = (try? FileManager.default.contentsOfDirectory(
+                at: staleDirectory,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]
+            )) ?? []
+            for staleURL in TemporaryAudioFileRemoval.ownedRecordingURLs(
+                in: staleDirectory,
+                candidates: candidates
+            ) {
+                do {
+                    try TemporaryAudioFileRemoval.removeAndVerify(
+                        staleURL,
+                        fileExists: { FileManager.default.fileExists(atPath: $0.path) },
+                        removeItem: { try FileManager.default.removeItem(at: $0) }
+                    )
+                } catch {
+                    os_log(.error, log: recordingLog, "failed to reconcile stale recording: %{public}@", error.localizedDescription)
+                }
+            }
+            try? FileManager.default.removeItem(
+                at: staleDirectory.appendingPathComponent(".owner.lock")
+            )
+            try? FileManager.default.removeItem(at: staleDirectory)
         }
-        return directory
+        let currentProcessID = getpid()
+        let processDirectory = rootDirectory.appendingPathComponent(
+            "process-\(currentProcessID)-\(UUID().uuidString)",
+            isDirectory: true
+        )
+        try? FileManager.default.createDirectory(
+            at: processDirectory,
+            withIntermediateDirectories: true
+        )
+        let lockFileDescriptor = acquireExclusiveLock(for: processDirectory) ?? -1
+        return (processDirectory, lockFileDescriptor)
     }()
+
+    private static var temporaryRecordingDirectory: URL {
+        temporaryRecordingWorkspace.directory
+    }
 
     private struct CaptureSource {
         let sessionID: RecordingSessionID
@@ -114,6 +169,7 @@ final class AudioRecorder: NSObject, ObservableObject, AVCaptureAudioDataOutputS
     }
 
     private static let sessionQueueKey = DispatchSpecificKey<UInt8>()
+    private static let sampleQueueKey = DispatchSpecificKey<UInt8>()
     private var captureSession: AVCaptureSession?
     private var currentInput: AVCaptureDeviceInput?
     private var audioDataOutput: AVCaptureAudioDataOutput?
@@ -183,9 +239,39 @@ final class AudioRecorder: NSObject, ObservableObject, AVCaptureAudioDataOutputS
     override init() {
         super.init()
         sessionQueue.setSpecific(key: Self.sessionQueueKey, value: 1)
+        sampleBufferQueue.setSpecific(key: Self.sampleQueueKey, value: 1)
     }
 
     deinit {
+        if DispatchQueue.getSpecific(key: Self.sampleQueueKey) != nil {
+            let sessionID = lifecycleLock.withLock { lifecycle -> RecordingSessionID? in
+                guard let sessionID = lifecycle.activeSessionID else { return nil }
+                _ = lifecycle.requestCancel(sessionID)
+                return sessionID
+            }
+            cancelWatchdog()
+            removeSessionObservers()
+            captureSourceLock.withLock { $0 = nil }
+            let session = captureSession
+            let output = audioDataOutput
+            output?.setSampleBufferDelegate(nil, queue: nil)
+            captureSession = nil
+            currentInput = nil
+            audioDataOutput = nil
+            let queue = sessionQueue
+            queue.async {
+                output?.setSampleBufferDelegate(nil, queue: nil)
+                if let session, session.isRunning {
+                    session.stopRunning()
+                }
+            }
+            if let sessionID {
+                _ = finishAudioFileOnSampleQueue(sessionID: sessionID)
+            }
+            try? audioFileLease.cleanup(removeItem: removeTemporaryFileAndVerify)
+            return
+        }
+
         let cleanup = {
             if let sessionID = self.lifecycleLock.withLock({ $0.activeSessionID }) {
                 _ = self.lifecycleLock.withLock { $0.requestCancel(sessionID) }
@@ -374,36 +460,42 @@ final class AudioRecorder: NSObject, ObservableObject, AVCaptureAudioDataOutputS
     private func finishAudioFileLocked(
         sessionID: RecordingSessionID
     ) -> TemporaryAudioFileLease.Finalization? {
-        var finalization = TemporaryAudioFileLease.Finalization(retainedURL: nil, cleanupError: nil)
-        var accepted = false
+        var finalization: TemporaryAudioFileLease.Finalization?
 
         // Drain all queued sample-buffer callbacks before releasing the writer.
         sampleBufferQueue.sync {
-            guard let disposition = self.lifecycleLock.withLock({ $0.didFinalize(sessionID) }) else {
-                return
-            }
-            accepted = true
-            let hasWriteError = self.fileWriteErrorLock.withLock { _ in
-                self.fileWriteError != nil
-            }
-            self.activeAudioFile = nil
-            self.activeAudioFormat = nil
-            finalization = self.audioFileLease.finalize(
-                discardRequested: disposition == .discard,
-                recordedFrameCount: self.recordedFrameCount,
-                hasWriteError: hasWriteError,
-                removeItem: self.removeTemporaryFileAndVerify
-            )
+            finalization = self.finishAudioFileOnSampleQueue(sessionID: sessionID)
         }
+
+        return finalization
+    }
+
+    private func finishAudioFileOnSampleQueue(
+        sessionID: RecordingSessionID
+    ) -> TemporaryAudioFileLease.Finalization? {
+        guard let disposition = lifecycleLock.withLock({ $0.didFinalize(sessionID) }) else {
+            return nil
+        }
+        let hasWriteError = fileWriteErrorLock.withLock { _ in
+            fileWriteError != nil
+        }
+        activeAudioFile = nil
+        activeAudioFormat = nil
+        let finalization = audioFileLease.finalize(
+            discardRequested: disposition == .discard,
+            recordedFrameCount: recordedFrameCount,
+            hasWriteError: hasWriteError,
+            removeItem: removeTemporaryFileAndVerify
+        )
 
         defer {
-            self.recordedFrameCount = 0
-            self.fileWriteErrorLock.withLock { _ in
-                self.fileWriteError = nil
+            recordedFrameCount = 0
+            fileWriteErrorLock.withLock { _ in
+                fileWriteError = nil
             }
         }
 
-        return accepted ? finalization : nil
+        return finalization
     }
 
     private func finalizeSessionLocked(_ sessionID: RecordingSessionID) -> TemporaryAudioFileLease.Finalization? {
@@ -752,7 +844,16 @@ final class AudioRecorder: NSObject, ObservableObject, AVCaptureAudioDataOutputS
     }
 
     func reserveRecording() -> RecordingSessionID? {
-        lifecycleLock.withLock { $0.reserveStart() }
+        let hasOutstandingArtifact: Bool
+        if DispatchQueue.getSpecific(key: Self.sessionQueueKey) != nil {
+            hasOutstandingArtifact = audioFileLease.fileURL != nil
+        } else {
+            hasOutstandingArtifact = sessionQueue.sync {
+                audioFileLease.fileURL != nil
+            }
+        }
+        guard !hasOutstandingArtifact else { return nil }
+        return lifecycleLock.withLock { $0.reserveStart() }
     }
 
     func startRecording(
@@ -794,18 +895,23 @@ final class AudioRecorder: NSObject, ObservableObject, AVCaptureAudioDataOutputS
                 }
             }
         } catch {
-            if DispatchQueue.getSpecific(key: Self.sessionQueueKey) != nil {
-                cancelWatchdog()
-                teardownSessionLocked()
-                _ = lifecycleLock.withLock { $0.failStart(sessionID) }
-                try? audioFileLease.cleanup(removeItem: removeTemporaryFileAndVerify)
-            } else {
-                sessionQueue.sync {
-                    cancelWatchdog()
-                    teardownSessionLocked()
-                    _ = lifecycleLock.withLock { $0.failStart(sessionID) }
-                    try? audioFileLease.cleanup(removeItem: removeTemporaryFileAndVerify)
+            let rollbackIfOwned = {
+                let ownsLifecycle = self.lifecycleLock.withLock {
+                    $0.activeSessionID == sessionID
                 }
+                let ownsCapture = self.captureSourceLock.withLock {
+                    $0?.sessionID == sessionID
+                }
+                guard ownsLifecycle || ownsCapture else { return }
+                self.cancelWatchdog()
+                self.teardownSessionLocked()
+                _ = self.lifecycleLock.withLock { $0.failStart(sessionID) }
+                try? self.audioFileLease.cleanup(removeItem: self.removeTemporaryFileAndVerify)
+            }
+            if DispatchQueue.getSpecific(key: Self.sessionQueueKey) != nil {
+                rollbackIfOwned()
+            } else {
+                sessionQueue.sync(execute: rollbackIfOwned)
             }
             throw error
         }
@@ -823,7 +929,18 @@ final class AudioRecorder: NSObject, ObservableObject, AVCaptureAudioDataOutputS
         sessionID: RecordingSessionID,
         completion: @escaping (URL?) -> Void
     ) -> Bool {
-        guard lifecycleLock.withLock({ $0.requestStop(sessionID) }) == .finish(.retain) else {
+        let decision = lifecycleLock.withLock { $0.requestStop(sessionID) }
+        if decision == .cancelReserved {
+            DispatchQueue.main.async {
+                if self.lifecycleLock.withLock({ $0.activeSessionID == nil }) {
+                    self.isRecording = false
+                    self.audioLevel = 0.0
+                }
+                completion(nil)
+            }
+            return true
+        }
+        guard decision == .finish(.retain) || decision == .finish(.discard) else {
             return false
         }
         let count = _bufferCount.withLock { $0 }

@@ -94,6 +94,8 @@ struct SetupView: View {
     @State private var testPhase: TestPhase = .idle
     @State private var testAudioRecorder: AudioRecorder? = nil
     @State private var testAudioRecordingSessionID: RecordingSessionID? = nil
+    @State private var testRunGeneration: UUID? = nil
+    @State private var testTranscriptionTask: Task<Void, Never>? = nil
     @State private var testAudioLevel: Float = 0.0
     @State private var testTranscript: String = ""
     @State private var testError: String? = nil
@@ -208,6 +210,7 @@ struct SetupView: View {
             }
         }
         .onDisappear {
+            stopTestHotkeyMonitoring()
             accessibilityTimer?.invalidate()
             screenRecordingTimer?.invalidate()
             appState.resumeHotkeyMonitoringAfterShortcutCapture()
@@ -1231,11 +1234,18 @@ struct SetupView: View {
                     guard let sessionID = recorder.reserveRecording() else {
                         throw AudioRecorderError.failedToStartCaptureSession("Recorder is busy.")
                     }
+                    let runGeneration = UUID()
+                    testRunGeneration = runGeneration
+                    testAudioRecorder = recorder
+                    testAudioRecordingSessionID = sessionID
                     recorder.onRecordingFailure = { [weak recorder] callbackSessionID, error in
                         guard let recorder else { return }
                         Task { @MainActor in
-                            guard testAudioRecordingSessionID == callbackSessionID else { return }
+                            guard testRunGeneration == runGeneration,
+                                  testAudioRecorder === recorder,
+                                  testAudioRecordingSessionID == callbackSessionID else { return }
                             testAudioRecordingSessionID = nil
+                            testRunGeneration = nil
                             testAudioLevelCancellable?.cancel()
                             testAudioLevelCancellable = nil
                             testAudioLevel = 0.0
@@ -1252,8 +1262,6 @@ struct SetupView: View {
                         sessionID: sessionID,
                         deviceUID: appState.selectedMicrophoneID
                     )
-                    testAudioRecorder = recorder
-                    testAudioRecordingSessionID = sessionID
                     testError = nil
                     testAudioLevelCancellable = recorder.$audioLevel
                         .receive(on: DispatchQueue.main)
@@ -1264,6 +1272,10 @@ struct SetupView: View {
                         testPhase = .recording
                     }
                 } catch {
+                    testRunGeneration = nil
+                    testAudioRecordingSessionID = nil
+                    testAudioRecorder?.cleanup()
+                    testAudioRecorder = nil
                     testHotkeyHarness.resetSession()
                     testError = error.localizedDescription
                     withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) {
@@ -1274,8 +1286,8 @@ struct SetupView: View {
             case .stop:
                 guard testPhase == .recording,
                       let recorder = testAudioRecorder,
-                      let sessionID = testAudioRecordingSessionID else { return }
-                testAudioRecordingSessionID = nil
+                      let sessionID = testAudioRecordingSessionID,
+                      let runGeneration = testRunGeneration else { return }
                 testAudioLevelCancellable?.cancel()
                 testAudioLevelCancellable = nil
                 testAudioLevel = 0.0
@@ -1284,27 +1296,37 @@ struct SetupView: View {
                 withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) {
                     testPhase = .transcribing
                 }
-                recorder.stopRecording(sessionID: sessionID) { url in
+                guard recorder.stopRecording(sessionID: sessionID, completion: { url in
+                    guard testRunGeneration == runGeneration,
+                          testAudioRecorder === recorder else {
+                        recorder.cleanup()
+                        return
+                    }
+                    testAudioRecordingSessionID = nil
                     guard let url else {
-                        Task { @MainActor in
-                            testHotkeyHarness.isTranscribing = false
-                            testAudioRecorder = nil
-                            if testError == nil {
-                                testError = "No audio file was created."
-                            }
-                            withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) {
-                                testPhase = .done
-                            }
-                            recorder.cleanup()
+                        testRunGeneration = nil
+                        testHotkeyHarness.isTranscribing = false
+                        testAudioRecorder = nil
+                        if testError == nil {
+                            testError = "No audio file was created."
                         }
+                        withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) {
+                            testPhase = .done
+                        }
+                        recorder.cleanup()
                         return
                     }
 
-                    Task {
+                    testTranscriptionTask = Task {
                         do {
                             let service = try appState.makeTranscriptionService()
                             let transcript = try await service.transcribe(fileURL: url)
+                            try Task.checkCancellation()
                             await MainActor.run {
+                                guard testRunGeneration == runGeneration,
+                                      testAudioRecorder === recorder else { return }
+                                testRunGeneration = nil
+                                testTranscriptionTask = nil
                                 testHotkeyHarness.isTranscribing = false
                                 testAudioRecorder = nil
                                 testTranscript = transcript
@@ -1314,9 +1336,15 @@ struct SetupView: View {
                             }
                         } catch {
                             await MainActor.run {
+                                guard testRunGeneration == runGeneration,
+                                      testAudioRecorder === recorder else { return }
+                                testRunGeneration = nil
+                                testTranscriptionTask = nil
                                 testHotkeyHarness.isTranscribing = false
                                 testAudioRecorder = nil
-                                testError = error.localizedDescription
+                                if !(error is CancellationError) {
+                                    testError = error.localizedDescription
+                                }
                                 withAnimation(.spring(response: 0.5, dampingFraction: 0.7)) {
                                     testPhase = .done
                                 }
@@ -1326,6 +1354,17 @@ struct SetupView: View {
                             recorder.cleanup()
                         }
                     }
+                }) else {
+                    testRunGeneration = nil
+                    testAudioRecordingSessionID = nil
+                    testHotkeyHarness.isTranscribing = false
+                    testAudioRecorder = nil
+                    testError = "Recording was no longer active."
+                    withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) {
+                        testPhase = .done
+                    }
+                    recorder.cleanup()
+                    return
                 }
 
             case .switchedToToggle:
@@ -1346,16 +1385,23 @@ struct SetupView: View {
 
     private func stopTestHotkeyMonitoring() {
         testHotkeyHarness.stop()
+        testRunGeneration = nil
+        testTranscriptionTask?.cancel()
+        testTranscriptionTask = nil
         testAudioLevelCancellable?.cancel()
         testAudioLevelCancellable = nil
         if let recorder = testAudioRecorder, let sessionID = testAudioRecordingSessionID {
             recorder.cancelRecording(sessionID: sessionID)
         }
+        testAudioRecorder?.cleanup()
         testAudioRecordingSessionID = nil
         testAudioRecorder = nil
     }
 
     private func resetTest() {
+        testRunGeneration = nil
+        testTranscriptionTask?.cancel()
+        testTranscriptionTask = nil
         testPhase = .idle
         testTranscript = ""
         testError = nil
