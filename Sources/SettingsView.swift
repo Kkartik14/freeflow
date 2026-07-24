@@ -66,6 +66,11 @@ struct ProviderSettingsFields: View {
     private func commitAPIBaseURL() {
         let trimmed = apiBaseURLInput.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedBaseURL = trimmed.isEmpty ? AppState.defaultAPIBaseURL : trimmed
+        guard (try? ProviderEndpoint.parse(resolvedBaseURL, mode: .production)) != nil else {
+            apiBaseURLInput = appState.apiBaseURL
+            appState.errorMessage = "Provider URL must be a valid HTTPS URL without embedded credentials or fragments."
+            return
+        }
         apiBaseURLInput = resolvedBaseURL
         appState.apiBaseURL = resolvedBaseURL
     }
@@ -138,6 +143,11 @@ struct ProviderSettingsFields: View {
 
     private func commitTranscriptionAPIURL() {
         let trimmed = transcriptionAPIURLInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.isEmpty || (try? ProviderEndpoint.parse(trimmed, mode: .production)) != nil else {
+            transcriptionAPIURLInput = appState.transcriptionAPIURL
+            appState.errorMessage = "Transcription URL must be a valid HTTPS URL without embedded credentials or fragments."
+            return
+        }
         transcriptionAPIURLInput = trimmed
         guard appState.transcriptionAPIURL != trimmed else { return }
         appState.transcriptionAPIURL = trimmed

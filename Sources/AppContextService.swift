@@ -7,6 +7,7 @@ struct AppSelectionSnapshot {
     let bundleIdentifier: String?
     let windowTitle: String?
     let selectedText: String?
+    let deliveryTarget: DeliveryTarget?
 }
 
 struct AppContext {
@@ -39,7 +40,7 @@ Return only two sentences, no labels, no markdown, no extra commentary.
     static let defaultScreenshotMaxDimension: CGFloat = 1024
 
     private let apiKey: String
-    private let baseURL: String
+    private let endpoint: ProviderEndpoint?
     private let customContextPrompt: String
     private let contextModel: String
     private let maxScreenshotDataURILength = 500_000
@@ -55,10 +56,14 @@ Return only two sentences, no labels, no markdown, no extra commentary.
         baseURL: String = "https://api.groq.com/openai/v1",
         customContextPrompt: String = "",
         contextModel: String = AppContextService.defaultContextModel,
-        screenshotMaxDimension: CGFloat = AppContextService.defaultScreenshotMaxDimension
+        screenshotMaxDimension: CGFloat = AppContextService.defaultScreenshotMaxDimension,
+        allowLocalDevelopmentHTTP: Bool = false
     ) {
         self.apiKey = apiKey
-        self.baseURL = baseURL
+        self.endpoint = try? ProviderEndpoint.parse(
+            baseURL,
+            mode: allowLocalDevelopmentHTTP ? .localDevelopment : .production
+        )
         self.customContextPrompt = customContextPrompt
         let trimmedModel = contextModel.trimmingCharacters(in: .whitespacesAndNewlines)
         self.contextModel = trimmedModel.isEmpty ? Self.defaultContextModel : trimmedModel
@@ -78,16 +83,33 @@ Return only two sentences, no labels, no markdown, no extra commentary.
                 appName: nil,
                 bundleIdentifier: nil,
                 windowTitle: nil,
-                selectedText: nil
+                selectedText: nil,
+                deliveryTarget: nil
             )
         }
 
         let appElement = AXUIElementCreateApplication(frontmostApp.processIdentifier)
+        let windowTitle = focusedWindowTitle(from: appElement) ?? frontmostApp.localizedName
         return AppSelectionSnapshot(
             appName: frontmostApp.localizedName,
             bundleIdentifier: frontmostApp.bundleIdentifier,
-            windowTitle: focusedWindowTitle(from: appElement) ?? frontmostApp.localizedName,
-            selectedText: rawSelectedText(from: appElement)
+            windowTitle: windowTitle,
+            selectedText: rawSelectedText(from: appElement),
+            deliveryTarget: deliveryTarget(
+                for: frontmostApp,
+                appElement: appElement,
+                windowTitle: windowTitle
+            )
+        )
+    }
+
+    func collectDeliveryTarget() -> DeliveryTarget? {
+        guard let frontmostApp = NSWorkspace.shared.frontmostApplication else { return nil }
+        let appElement = AXUIElementCreateApplication(frontmostApp.processIdentifier)
+        return deliveryTarget(
+            for: frontmostApp,
+            appElement: appElement,
+            windowTitle: focusedWindowTitle(from: appElement)
         )
     }
 
@@ -114,7 +136,9 @@ Return only two sentences, no labels, no markdown, no extra commentary.
         let appElement = AXUIElementCreateApplication(frontmostApp.processIdentifier)
 
         let windowTitle = focusedWindowTitle(from: appElement) ?? appName
-        let selectedText = selectedText(from: appElement)
+        let selectedText = selectedText(from: appElement).map {
+            ContextTextPolicy.contextSelection($0).text
+        }
         let screenshot = captureActiveWindowScreenshot(
             processIdentifier: frontmostApp.processIdentifier,
             appElement: appElement,
@@ -215,7 +239,8 @@ Return only two sentences, no labels, no markdown, no extra commentary.
         model: String
     ) async -> (activity: String, prompt: String)? {
         do {
-            var request = URLRequest(url: URL(string: "\(baseURL)/chat/completions")!)
+            guard let endpoint else { return nil }
+            var request = URLRequest(url: endpoint.restURL(appending: ["chat", "completions"]))
             request.httpMethod = "POST"
             request.timeoutInterval = contextRequestTimeoutSeconds
             request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
@@ -361,6 +386,59 @@ Selected text: \(selectedText ?? "None")
         }
 
         return nil
+    }
+
+    private func deliveryTarget(
+        for app: NSRunningApplication,
+        appElement: AXUIElement,
+        windowTitle: String?
+    ) -> DeliveryTarget? {
+        guard let bundleIdentifier = trimmedText(app.bundleIdentifier),
+              let windowTitle = trimmedText(windowTitle),
+              let focusedElement = accessibilityElement(
+                from: appElement,
+                attribute: kAXFocusedUIElementAttribute as CFString
+              ),
+              let role = accessibilityString(
+                from: focusedElement,
+                attribute: kAXRoleAttribute as CFString
+              ) else {
+            return nil
+        }
+
+        let identifier = accessibilityString(
+            from: focusedElement,
+            attribute: kAXIdentifierAttribute as CFString
+        )
+        let frame: DeliveryFocusedElement.Frame?
+        if let point = accessibilityPoint(
+            from: focusedElement,
+            attribute: kAXPositionAttribute as CFString
+        ), let size = accessibilitySize(
+            from: focusedElement,
+            attribute: kAXSizeAttribute as CFString
+        ) {
+            frame = .init(
+                x: point.x,
+                y: point.y,
+                width: size.width,
+                height: size.height
+            )
+        } else {
+            frame = nil
+        }
+        guard identifier != nil || frame != nil else { return nil }
+
+        return DeliveryTarget(
+            processIdentifier: app.processIdentifier,
+            bundleIdentifier: bundleIdentifier,
+            windowTitle: windowTitle,
+            focusedElement: DeliveryFocusedElement(
+                role: role,
+                identifier: identifier,
+                frame: frame
+            )
+        )
     }
 
     private func accessibilityElement(from element: AXUIElement, attribute: CFString) -> AXUIElement? {
@@ -538,27 +616,11 @@ Selected text: \(selectedText ?? "None")
             }
         }
 
-        guard let fullScreenImage = CGWindowListCreateImage(
-            CGRect.infinite,
-            .optionOnScreenOnly,
-            kCGNullWindowID,
-            [.bestResolution]
-        ) else {
-            return (nil, nil, "Could not capture screenshot from the active window")
-        }
-
-        if let croppedImage = croppedWhitespaceImage(from: fullScreenImage),
-           let dataURL = convertImageToDataURL(
-            croppedImage,
-            mimeType: "image/jpeg",
-            fileType: .jpeg,
-            compression: screenshotCompressionPrimary,
-            maxDimension: screenshotMaxDimension
-        ) {
-            return (dataURL, "image/jpeg", nil)
-        }
-
-        return (nil, nil, "Could not capture screenshot within size limits")
+        return (
+            nil,
+            nil,
+            "Could not capture the active application window; broader screen capture is disabled."
+        )
     }
 
     private func captureWindowImage(
@@ -661,74 +723,6 @@ Selected text: \(selectedText ?? "None")
         }
 
         return nil
-    }
-
-    private func croppedWhitespaceImage(from image: CGImage) -> CGImage? {
-        let width = image.width
-        let height = image.height
-        guard width > 0, height > 0 else { return nil }
-
-        let bytesPerPixel = 4
-        let bytesPerRow = width * bytesPerPixel
-        let byteCount = bytesPerRow * height
-        var pixelData = Array(repeating: UInt8(0), count: byteCount)
-
-        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
-              let context = CGContext(
-                data: &pixelData,
-                width: width,
-                height: height,
-                bitsPerComponent: 8,
-                bytesPerRow: bytesPerRow,
-                space: colorSpace,
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-              ) else {
-            return image
-        }
-
-        let drawRect = CGRect(origin: .zero, size: CGSize(width: width, height: height))
-        context.draw(image, in: drawRect)
-
-        let whiteThreshold: UInt8 = 245
-        let alphaThreshold: UInt8 = 5
-        var minX = width
-        var minY = height
-        var maxX: Int = -1
-        var maxY: Int = -1
-        var hasContent = false
-
-        for y in 0..<height {
-            let rowOffset = y * bytesPerRow
-            for x in 0..<width {
-                let offset = rowOffset + x * bytesPerPixel
-                let r = pixelData[offset]
-                let g = pixelData[offset + 1]
-                let b = pixelData[offset + 2]
-                let a = pixelData[offset + 3]
-
-                if a <= alphaThreshold { continue }
-                if r >= whiteThreshold && g >= whiteThreshold && b >= whiteThreshold {
-                    continue
-                }
-
-                hasContent = true
-                minX = min(minX, x)
-                minY = min(minY, y)
-                maxX = max(maxX, x)
-                maxY = max(maxY, y)
-            }
-        }
-
-        guard hasContent else { return image }
-
-        let cropRect = CGRect(
-            x: CGFloat(minX),
-            y: CGFloat(minY),
-            width: CGFloat(maxX - minX + 1),
-            height: CGFloat(maxY - minY + 1)
-        )
-
-        return image.cropping(to: cropRect) ?? image
     }
 
     private func resizedImage(for image: CGImage, maxDimension: CGFloat) -> CGImage? {

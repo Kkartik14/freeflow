@@ -122,7 +122,7 @@ test-swift: $(TEST_RUNNER) | bootstrap
 	@$(SWIFT) test --scratch-path "$(BUILD_DIR)/swiftpm"
 	@$(TEST_RUNNER)
 
-$(TEST_RUNNER): Sources/AppContextService.swift Sources/CharacterizationCore/RealtimeEndpoint.swift Sources/CharacterizationCore/RealtimeTranscriptionPolicy.swift Sources/LLMAPITransport.swift Sources/ModelConfiguration.swift Sources/RealtimeTranscriptionService.swift Tests/AppContextServiceTests.swift
+$(TEST_RUNNER): Sources/AppContextService.swift Sources/CharacterizationCore/ContextPrivacyPolicy.swift Sources/CharacterizationCore/RealtimeEndpoint.swift Sources/CharacterizationCore/RealtimeTranscriptionPolicy.swift Sources/LLMAPITransport.swift Sources/ModelConfiguration.swift Sources/RealtimeTranscriptionService.swift Tests/AppContextServiceTests.swift
 $(TEST_RUNNER): | bootstrap
 	@mkdir -p "$(BUILD_DIR)"
 	$(SWIFTC) \
@@ -131,6 +131,7 @@ $(TEST_RUNNER): | bootstrap
 		-sdk "$$(xcrun --sdk macosx --show-sdk-path)" \
 		-target $(ARCH)-apple-macosx13.0 \
 		Sources/AppContextService.swift \
+		Sources/CharacterizationCore/ContextPrivacyPolicy.swift \
 		Sources/CharacterizationCore/RealtimeEndpoint.swift \
 		Sources/CharacterizationCore/RealtimeTranscriptionPolicy.swift \
 		Sources/LLMAPITransport.swift \

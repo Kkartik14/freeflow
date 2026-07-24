@@ -302,7 +302,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
 
     @Published var transcriptionAPIURL: String {
         didSet {
-            persistOptionalAPIValue(transcriptionAPIURL, account: transcriptionAPIURLStorageKey)
+            persistTranscriptionAPIURL(transcriptionAPIURL)
         }
     }
 
@@ -599,6 +599,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
     private var contextService: AppContextService
     private var contextCaptureTask: Task<AppContext?, Never>?
     private var capturedContext: AppContext?
+    private var contextCaptureGenerationGate = ContextCaptureGenerationGate()
     private var hasShownScreenshotPermissionAlert = false
     private var audioDeviceObservers: [NSObjectProtocol] = []
     private var needsMicrophoneRefreshAfterRecording = false
@@ -607,6 +608,8 @@ final class AppState: ObservableObject, @unchecked Sendable {
     private var activeRecordingTriggerMode: RecordingTriggerMode?
     private var activeAudioRecordingSessionID: RecordingSessionID?
     private var currentSessionIntent: SessionIntent = .dictation
+    private var activeDeliveryTarget: DeliveryTarget?
+    private var deliveryGenerationGate = DeliveryGenerationGate()
     private var pendingSelectionSnapshot: AppSelectionSnapshot?
     private var pendingManualCommandInvocation = false
     private var pendingShortcutStartTask: Task<Void, Never>?
@@ -631,7 +634,11 @@ final class AppState: ObservableObject, @unchecked Sendable {
         let apiKey = Self.loadStoredAPIKey(account: apiKeyStorageKey)
         let apiBaseURL = Self.loadStoredAPIBaseURL(account: "api_base_url")
         let transcriptionModel = UserDefaults.standard.string(forKey: transcriptionModelStorageKey) ?? Self.defaultTranscriptionModel
-        let transcriptionAPIURL = Self.loadOptionalStoredAPIValue(account: transcriptionAPIURLStorageKey)
+        let storedTranscriptionAPIURL = Self.loadOptionalStoredAPIValue(account: transcriptionAPIURLStorageKey)
+        let transcriptionAPIURL = (try? ProviderEndpoint.parse(
+            storedTranscriptionAPIURL,
+            mode: .production
+        )) == nil ? "" : storedTranscriptionAPIURL
         let transcriptionAPIKey = Self.loadStoredAPIKey(account: transcriptionAPIKeyStorageKey)
         let postProcessingModel = UserDefaults.standard.string(forKey: postProcessingModelStorageKey) ?? Self.defaultPostProcessingModel
         let postProcessingFallbackModel = Self.loadStoredPostProcessingFallbackModel(
@@ -866,8 +873,11 @@ final class AppState: ObservableObject, @unchecked Sendable {
     }
 
     private static func loadStoredAPIBaseURL(account: String) -> String {
-        if let stored = AppSettingsStorage.load(account: account), !stored.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return stored
+        if let stored = AppSettingsStorage.load(account: account) {
+            let trimmed = stored.trimmingCharacters(in: .whitespacesAndNewlines)
+            if (try? ProviderEndpoint.parse(trimmed, mode: .production)) != nil {
+                return trimmed
+            }
         }
         return defaultAPIBaseURL
     }
@@ -993,8 +1003,17 @@ final class AppState: ObservableObject, @unchecked Sendable {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty || trimmed == Self.defaultAPIBaseURL {
             AppSettingsStorage.delete(account: apiBaseURLStorageKey)
-        } else {
+        } else if (try? ProviderEndpoint.parse(trimmed, mode: .production)) != nil {
             AppSettingsStorage.save(trimmed, account: apiBaseURLStorageKey)
+        }
+    }
+
+    private func persistTranscriptionAPIURL(_ value: String) {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            AppSettingsStorage.delete(account: transcriptionAPIURLStorageKey)
+        } else if (try? ProviderEndpoint.parse(trimmed, mode: .production)) != nil {
+            AppSettingsStorage.save(trimmed, account: transcriptionAPIURLStorageKey)
         }
     }
 
@@ -1789,10 +1808,11 @@ final class AppState: ObservableObject, @unchecked Sendable {
     /// trigger shortcut to be fully released.
     func copyLastTranscriptToPasteboard() {
         guard !lastTranscript.isEmpty else { return }
-        let pendingClipboardRestore = writeTranscriptToPasteboard(lastTranscript)
-        pasteAtCursorWhenShortcutReleased { [weak self] in
-            self?.restoreClipboardIfNeeded(pendingClipboardRestore)
-        }
+        deliverTranscript(
+            lastTranscript,
+            expectedTarget: contextService.collectDeliveryTarget(),
+            shouldPressEnter: false
+        )
     }
 
     func toggleRecording() {
@@ -1828,7 +1848,9 @@ final class AppState: ObservableObject, @unchecked Sendable {
         cancelRecordingInitializationTimer()
         contextCaptureTask?.cancel()
         contextCaptureTask = nil
+        contextCaptureGenerationGate.invalidateAll()
         capturedContext = nil
+        activeDeliveryTarget = nil
         currentSessionIntent = .dictation
         isRecording = false
         errorMessage = nil
@@ -1856,7 +1878,9 @@ final class AppState: ObservableObject, @unchecked Sendable {
         transcriptionTask = nil
         contextCaptureTask?.cancel()
         contextCaptureTask = nil
+        contextCaptureGenerationGate.invalidateAll()
         capturedContext = nil
+        activeDeliveryTarget = nil
         shortcutSessionController.reset()
         activeRecordingTriggerMode = nil
         currentSessionIntent = .dictation
@@ -1935,6 +1959,12 @@ final class AppState: ObservableObject, @unchecked Sendable {
         let rawSelectedText = selectionSnapshot.selectedText ?? ""
         let trimmedSelectedText = rawSelectedText.trimmingCharacters(in: .whitespacesAndNewlines)
 
+        if !trimmedSelectedText.isEmpty,
+           !ContextTextPolicy.isValidEditSelection(rawSelectedText) {
+            rejectOversizedCommandModeSelection(triggerMode: triggerMode)
+            return nil
+        }
+
         switch commandModeStyle {
         case .automatic:
             if !trimmedSelectedText.isEmpty {
@@ -1981,6 +2011,22 @@ final class AppState: ObservableObject, @unchecked Sendable {
         scheduleReadyStatusReset(after: 2, matching: ["Select text to transform first"])
     }
 
+    private func rejectOversizedCommandModeSelection(triggerMode: RecordingTriggerMode) {
+        currentSessionIntent = .dictation
+        activeRecordingTriggerMode = nil
+        pendingSelectionSnapshot = nil
+        pendingManualCommandInvocation = false
+        errorMessage = "The selected text is too large for Edit Mode. Select a smaller passage and try again."
+        statusText = "Selection too large"
+        debugStatusMessage = "Edit mode selection exceeded the UTF-8 byte limit"
+        shortcutSessionController.reset()
+        if triggerMode == .toggle {
+            cancelPendingShortcutStart()
+        }
+        playAlertSound(named: "Basso")
+        scheduleReadyStatusReset(after: 3, matching: ["Selection too large"])
+    }
+
     private func rejectInvalidCommandModeModifier(triggerMode: RecordingTriggerMode, message: String) {
         currentSessionIntent = .dictation
         activeRecordingTriggerMode = nil
@@ -2012,7 +2058,10 @@ final class AppState: ObservableObject, @unchecked Sendable {
                 : scheduledManualCommandInvocation,
             startedAt: t0
         ) else { return }
-        guard ensureMicrophoneAccess() else { return }
+        guard ensureMicrophoneAccess() else {
+            activeDeliveryTarget = nil
+            return
+        }
         os_log(.info, log: recordingLog, "mic access check passed: %.3fms", (CFAbsoluteTimeGetCurrent() - t0) * 1000)
         applyAudioInterruptionIfNeeded()
         beginRecording(triggerMode: triggerMode)
@@ -2060,6 +2109,8 @@ final class AppState: ObservableObject, @unchecked Sendable {
         }
 
         currentSessionIntent = resolvedIntent
+        activeDeliveryTarget = selectionSnapshot.deliveryTarget
+        deliveryGenerationGate.invalidateAll()
         overlayManager.setRecordingTriggerMode(triggerMode, animated: false)
         return true
     }
@@ -2160,6 +2211,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
         pendingMicrophonePermissionTriggerMode = triggerMode
         pendingMicrophonePermissionSelectionSnapshot = selectionSnapshot
         pendingMicrophonePermissionManualCommandRequested = manualCommandRequested
+        activeDeliveryTarget = nil
         hotkeyManager.stop()
         shortcutSessionController.reset()
         activeRecordingTriggerMode = nil
@@ -2294,7 +2346,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
                     guard self.activeAudioRecordingSessionID == sessionID,
                           self.isRecording,
                           self.activeRecordingTriggerMode != nil else { return }
-                    self.startContextCapture()
+                    self.startContextCapture(sessionID: sessionID)
                     self.audioLevelCancellable = self.audioRecorder.$audioLevel
                         .receive(on: DispatchQueue.main)
                         .sink { [weak self] level in
@@ -2321,7 +2373,9 @@ final class AppState: ObservableObject, @unchecked Sendable {
         audioLevelCancellable = nil
         contextCaptureTask?.cancel()
         contextCaptureTask = nil
+        contextCaptureGenerationGate.invalidateAll()
         capturedContext = nil
+        activeDeliveryTarget = nil
         tearDownRealtimeService()
         audioRecorder.cleanup()
         restoreAudioInterruptionIfNeeded()
@@ -2677,6 +2731,8 @@ final class AppState: ObservableObject, @unchecked Sendable {
         activeRecordingTriggerMode = nil
         let sessionIntent = currentSessionIntent
         currentSessionIntent = .dictation
+        let sessionDeliveryTarget = activeDeliveryTarget
+        activeDeliveryTarget = nil
         audioRecorder.onRecordingReady = nil
         audioRecorder.onRecordingFailure = nil
         audioLevelCancellable?.cancel()
@@ -2684,6 +2740,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
         debugStatusMessage = "Preparing audio"
         let sessionContext = capturedContext
         let inFlightContextTask = contextCaptureTask
+        contextCaptureGenerationGate.invalidateAll()
         capturedContext = nil
         contextCaptureTask = nil
         lastRawTranscript = ""
@@ -2867,7 +2924,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
                                 self.overlayManager.dismiss()
                             }
                             if shouldPressEnterAfterPaste {
-                                self.pressEnterWhenShortcutReleased()
+                                self.deliverEnterOnly(expectedTarget: sessionDeliveryTarget)
                             }
                         } else {
                             self.statusText = completionStatusText
@@ -2880,16 +2937,11 @@ final class AppState: ObservableObject, @unchecked Sendable {
                                 }
                             }
 
-                            let pendingClipboardRestore = self.writeTranscriptToPasteboard(trimmedFinalTranscript)
-                            self.pasteAtCursorWhenShortcutReleased {
-                                if shouldPressEnterAfterPaste {
-                                    self.pressEnterAfterPaste {
-                                        self.restoreClipboardIfNeeded(pendingClipboardRestore)
-                                    }
-                                } else {
-                                    self.restoreClipboardIfNeeded(pendingClipboardRestore)
-                                }
-                            }
+                            self.deliverTranscript(
+                                trimmedFinalTranscript,
+                                expectedTarget: sessionDeliveryTarget,
+                                shouldPressEnter: shouldPressEnterAfterPaste
+                            )
                         }
 
                         self.audioRecorder.cleanup()
@@ -3047,8 +3099,9 @@ final class AppState: ObservableObject, @unchecked Sendable {
         realtimeService = nil
     }
 
-    private func startContextCapture() {
+    private func startContextCapture(sessionID: RecordingSessionID) {
         contextCaptureTask?.cancel()
+        let generation = contextCaptureGenerationGate.begin()
         capturedContext = nil
         lastContextSummary = "Collecting app context..."
         lastPostProcessingStatus = ""
@@ -3058,7 +3111,10 @@ final class AppState: ObservableObject, @unchecked Sendable {
         contextCaptureTask = Task { [weak self] in
             guard let self else { return nil }
             let context = await self.contextService.collectContext()
+            guard !Task.isCancelled else { return nil }
             await MainActor.run {
+                guard self.contextCaptureGenerationGate.accepts(generation),
+                      self.activeAudioRecordingSessionID == sessionID else { return }
                 self.capturedContext = context
                 self.lastContextSummary = context.contextSummary
                 self.lastContextScreenshotDataURL = context.screenshotDataURL
@@ -3165,7 +3221,9 @@ final class AppState: ObservableObject, @unchecked Sendable {
             audioLevelCancellable = nil
             contextCaptureTask?.cancel()
             contextCaptureTask = nil
+            contextCaptureGenerationGate.invalidateAll()
             capturedContext = nil
+            activeDeliveryTarget = nil
             isRecording = false
             restoreAudioInterruptionIfNeeded()
             shortcutSessionController.reset()
@@ -3372,14 +3430,74 @@ final class AppState: ObservableObject, @unchecked Sendable {
         keyUp?.post(tap: .cgSessionEventTap)
     }
 
+    private func deliverTranscript(
+        _ transcript: String,
+        expectedTarget: DeliveryTarget?,
+        shouldPressEnter: Bool
+    ) {
+        let generation = deliveryGenerationGate.begin()
+        performAfterShortcutReleased { [weak self] in
+            guard let self, self.deliveryGenerationGate.accepts(generation) else { return }
+            let currentTarget = self.contextService.collectDeliveryTarget()
+            guard DeliveryPolicy.decision(expected: expectedTarget, current: currentTarget) == .deliver else {
+                _ = self.writeTranscriptToPasteboard(transcript, preserveOriginal: false)
+                self.deliveryGenerationGate.invalidate(generation)
+                self.statusText = "Focus changed — copied; paste manually"
+                self.debugStatusMessage = "Synthetic paste blocked because the focused target changed"
+                self.scheduleReadyStatusReset(
+                    after: 4,
+                    matching: ["Focus changed — copied; paste manually"]
+                )
+                return
+            }
+
+            let pendingClipboardRestore = self.writeTranscriptToPasteboard(transcript)
+            self.pasteAtCursor()
+            if shouldPressEnter {
+                self.pressEnterAfterPaste(
+                    expectedTarget: expectedTarget,
+                    generation: generation
+                ) {
+                    self.restoreClipboardIfNeeded(pendingClipboardRestore, generation: generation)
+                }
+            } else {
+                self.restoreClipboardIfNeeded(pendingClipboardRestore, generation: generation)
+            }
+        }
+    }
+
+    private func deliverEnterOnly(expectedTarget: DeliveryTarget?) {
+        let generation = deliveryGenerationGate.begin()
+        performAfterShortcutReleased { [weak self] in
+            guard let self, self.deliveryGenerationGate.accepts(generation) else { return }
+            let currentTarget = self.contextService.collectDeliveryTarget()
+            guard DeliveryPolicy.decision(expected: expectedTarget, current: currentTarget) == .deliver else {
+                self.deliveryGenerationGate.invalidate(generation)
+                self.statusText = "Focus changed — Enter not pressed"
+                self.debugStatusMessage = "Synthetic Enter blocked because the focused target changed"
+                self.scheduleReadyStatusReset(
+                    after: 4,
+                    matching: ["Focus changed — Enter not pressed"]
+                )
+                return
+            }
+            self.pressEnter()
+            self.deliveryGenerationGate.invalidate(generation)
+        }
+    }
+
     /// Writes the final transcript to the system pasteboard.
     /// Also handles appending necessary trailing spaces, declaring transient
     /// types for clipboard managers, and saving the clipboard state for later restoration.
     /// - Parameter transcript: The text to be pasted.
     /// - Returns: A `PendingClipboardRestore` object if clipboard preservation is enabled, otherwise nil.
-    private func writeTranscriptToPasteboard(_ transcript: String) -> PendingClipboardRestore? {
+    private func writeTranscriptToPasteboard(
+        _ transcript: String,
+        preserveOriginal: Bool? = nil
+    ) -> PendingClipboardRestore? {
         let pasteboard = NSPasteboard.general
-        let snapshot = preserveClipboard ? PreservedPasteboardSnapshot(pasteboard: pasteboard) : nil
+        let shouldPreserveOriginal = preserveOriginal ?? preserveClipboard
+        let snapshot = shouldPreserveOriginal ? PreservedPasteboardSnapshot(pasteboard: pasteboard) : nil
 
         // Append a space when ending with sentence-ending punctuation so the
         // next dictation does not jam against the prior period.
@@ -3432,12 +3550,26 @@ final class AppState: ObservableObject, @unchecked Sendable {
         )
     }
 
-    private func restoreClipboardIfNeeded(_ pendingRestore: PendingClipboardRestore?) {
-        guard let pendingRestore else { return }
+    private func restoreClipboardIfNeeded(
+        _ pendingRestore: PendingClipboardRestore?,
+        generation: DeliveryGeneration? = nil
+    ) {
+        guard let pendingRestore else {
+            if let generation {
+                deliveryGenerationGate.invalidate(generation)
+            }
+            return
+        }
 
         // Some apps consume Cmd-V asynchronously, so restoring too quickly can paste
         // the pre-dictation clipboard instead of the transcript.
-        DispatchQueue.main.asyncAfter(deadline: .now() + clipboardRestoreDelay) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + clipboardRestoreDelay) { [weak self] in
+            guard let self else { return }
+            defer {
+                if let generation {
+                    self.deliveryGenerationGate.invalidate(generation)
+                }
+            }
             let pasteboard = NSPasteboard.general
             // A bare changeCount check is too strict: browsers, iCloud Universal
             // Clipboard sync, and other background apps bump the change count
@@ -3467,23 +3599,24 @@ final class AppState: ObservableObject, @unchecked Sendable {
         }
     }
 
-    private func pasteAtCursorWhenShortcutReleased(completion: (() -> Void)? = nil) {
-        performAfterShortcutReleased { [weak self] in
-            self?.pasteAtCursor()
-            completion?()
-        }
-    }
-
-    private func pressEnterWhenShortcutReleased(completion: (() -> Void)? = nil) {
-        performAfterShortcutReleased { [weak self] in
-            self?.pressEnter()
-            completion?()
-        }
-    }
-
-    private func pressEnterAfterPaste(completion: (() -> Void)? = nil) {
+    private func pressEnterAfterPaste(
+        expectedTarget: DeliveryTarget?,
+        generation: DeliveryGeneration,
+        completion: (() -> Void)? = nil
+    ) {
         DispatchQueue.main.asyncAfter(deadline: .now() + pressEnterAfterPasteDelay) { [weak self] in
-            self?.pressEnter()
+            guard let self else { return }
+            guard self.deliveryGenerationGate.accepts(generation) else {
+                completion?()
+                return
+            }
+            let currentTarget = self.contextService.collectDeliveryTarget()
+            if DeliveryPolicy.decision(expected: expectedTarget, current: currentTarget) == .deliver {
+                self.pressEnter()
+            } else {
+                self.statusText = "Focus changed — Enter not pressed"
+                self.debugStatusMessage = "Synthetic Enter blocked because the focused target changed"
+            }
             completion?()
         }
     }

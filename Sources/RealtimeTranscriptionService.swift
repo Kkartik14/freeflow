@@ -92,6 +92,21 @@ final class RealtimeTranscriptionService: @unchecked Sendable {
         let apiKey: String
         let model: String
         let language: String?
+        let allowLocalDevelopmentHTTP: Bool
+
+        init(
+            baseURL: String,
+            apiKey: String,
+            model: String,
+            language: String?,
+            allowLocalDevelopmentHTTP: Bool = false
+        ) {
+            self.baseURL = baseURL
+            self.apiKey = apiKey
+            self.model = model
+            self.language = language
+            self.allowLocalDevelopmentHTTP = allowLocalDevelopmentHTTP
+        }
     }
 
     private let config: Configuration
@@ -157,7 +172,8 @@ final class RealtimeTranscriptionService: @unchecked Sendable {
         guard let wsURL = Self.deriveWebSocketURL(
             baseURL: config.baseURL,
             model: config.model,
-            language: config.language
+            language: config.language,
+            allowLocalDevelopmentHTTP: config.allowLocalDevelopmentHTTP
         ) else {
             throw RealtimeTranscriptionError.invalidBaseURL(config.baseURL)
         }
@@ -716,8 +732,12 @@ final class RealtimeTranscriptionService: @unchecked Sendable {
     static func deriveWebSocketURL(
         baseURL: String,
         model: String,
-        language: String?
+        language: String?,
+        allowLocalDevelopmentHTTP: Bool = false
     ) -> URL? {
-        RealtimeEndpoint.deriveWebSocketURL(baseURL: baseURL)
+        RealtimeEndpoint.deriveWebSocketURL(
+            baseURL: baseURL,
+            mode: allowLocalDevelopmentHTTP ? .localDevelopment : .production
+        )
     }
 }

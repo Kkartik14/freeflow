@@ -64,15 +64,16 @@ final class RealtimeEndpointCharacterizationTests: XCTestCase {
         XCTAssertEqual(url?.absoluteString, "wss://api.example.com/proxy/v1/realtime?intent=transcription")
     }
 
-    func testConvertsHTTPAndAcceptsWebSocketSchemes() {
+    func testLocalHTTPRequiresExplicitDevelopmentModeAndWebSocketSchemesAreRejected() {
+        XCTAssertNil(RealtimeEndpoint.deriveWebSocketURL(baseURL: "http://localhost:8080"))
         XCTAssertEqual(
-            RealtimeEndpoint.deriveWebSocketURL(baseURL: "http://localhost:8080")?.absoluteString,
+            RealtimeEndpoint.deriveWebSocketURL(
+                baseURL: "http://localhost:8080",
+                mode: .localDevelopment
+            )?.absoluteString,
             "ws://localhost:8080/v1/realtime?intent=transcription"
         )
-        XCTAssertEqual(
-            RealtimeEndpoint.deriveWebSocketURL(baseURL: "wss://api.example.com/v1")?.absoluteString,
-            "wss://api.example.com/v1/realtime?intent=transcription"
-        )
+        XCTAssertNil(RealtimeEndpoint.deriveWebSocketURL(baseURL: "wss://api.example.com/v1"))
     }
 
     func testPreservesExistingQueryAndIntent() {
@@ -294,6 +295,135 @@ final class TranscriptionResponseEnvelopeTests: XCTestCase {
         ] {
             XCTAssertThrowsError(try TranscriptionResponseEnvelope.text(from: data))
         }
+    }
+}
+
+final class ContextCaptureGenerationTests: XCTestCase {
+    func testOnlyTheCurrentCaptureCanPublish() {
+        var gate = ContextCaptureGenerationGate()
+        let first = gate.begin()
+        let second = gate.begin()
+
+        XCTAssertFalse(gate.accepts(first))
+        XCTAssertTrue(gate.accepts(second))
+        gate.invalidate(second)
+        XCTAssertFalse(gate.accepts(second))
+    }
+}
+
+final class ContextTextPolicyTests: XCTestCase {
+    func testUTF8CapPreservesWholeExtendedGraphemes() {
+        let result = ContextTextPolicy.cap("ab👨🏽‍💻cd", maximumUTF8Bytes: 8)
+
+        XCTAssertEqual(result.text, "ab")
+        XCTAssertTrue(result.wasTruncated)
+        XCTAssertLessThanOrEqual(result.text.utf8.count, 8)
+    }
+
+    func testContextAndEditBudgetsArePurposeSpecific() {
+        let oversizedContext = String(repeating: "x", count: ContextTextPolicy.contextSelectionMaximumUTF8Bytes + 1)
+        XCTAssertTrue(ContextTextPolicy.contextSelection(oversizedContext).wasTruncated)
+
+        let oversizedEdit = String(repeating: "x", count: ContextTextPolicy.editSelectionMaximumUTF8Bytes + 1)
+        XCTAssertFalse(ContextTextPolicy.isValidEditSelection(oversizedEdit))
+        XCTAssertTrue(ContextTextPolicy.isValidEditSelection("small selection"))
+    }
+}
+
+final class ProviderEndpointTests: XCTestCase {
+    func testProductionRequiresHTTPSAndRejectsAuthorityConfusion() throws {
+        XCTAssertNoThrow(try ProviderEndpoint.parse("https://api.example.com/v1", mode: .production))
+        for raw in [
+            "http://api.example.com/v1",
+            "ws://api.example.com/v1",
+            "https://user:pass@api.example.com/v1",
+            "https://api.example.com/v1#fragment",
+            "file:///tmp/provider",
+            "/relative/path",
+        ] {
+            XCTAssertThrowsError(try ProviderEndpoint.parse(raw, mode: .production), raw)
+        }
+    }
+
+    func testLocalDevelopmentAllowsOnlyExplicitLoopbackHTTP() throws {
+        XCTAssertThrowsError(try ProviderEndpoint.parse("http://localhost:8080/v1", mode: .production))
+        XCTAssertNoThrow(try ProviderEndpoint.parse("http://localhost:8080/v1", mode: .localDevelopment))
+        XCTAssertNoThrow(try ProviderEndpoint.parse("http://127.0.0.1:8080/v1", mode: .localDevelopment))
+        XCTAssertNoThrow(try ProviderEndpoint.parse("http://[::1]:8080/v1", mode: .localDevelopment))
+        XCTAssertThrowsError(try ProviderEndpoint.parse("http://192.168.1.2:8080/v1", mode: .localDevelopment))
+        XCTAssertThrowsError(try ProviderEndpoint.parse("http://127.evil.com:8080/v1", mode: .localDevelopment))
+        XCTAssertThrowsError(try ProviderEndpoint.parse("http://127.0.0.1.evil:8080/v1", mode: .localDevelopment))
+    }
+
+    func testRESTAndRealtimeDerivationSharePrefixAndQuery() throws {
+        let endpoint = try ProviderEndpoint.parse(
+            "https://api.example.com/proxy/v1?region=in",
+            mode: .production
+        )
+        XCTAssertEqual(
+            endpoint.restURL(appending: ["audio", "transcriptions"]).absoluteString,
+            "https://api.example.com/proxy/v1/audio/transcriptions?region=in"
+        )
+        XCTAssertEqual(
+            endpoint.realtimeURL().absoluteString,
+            "wss://api.example.com/proxy/v1/realtime?region=in&intent=transcription"
+        )
+    }
+}
+
+final class DeliveryPolicyTests: XCTestCase {
+    private let target = DeliveryTarget(
+        processIdentifier: 42,
+        bundleIdentifier: "com.example.editor",
+        windowTitle: "Document",
+        focusedElement: .init(
+            role: "AXTextArea",
+            identifier: "editor",
+            frame: .init(x: 10, y: 20, width: 300, height: 200)
+        )
+    )
+
+    func testExactTargetAllowsDelivery() {
+        XCTAssertEqual(DeliveryPolicy.decision(expected: target, current: target), .deliver)
+    }
+
+    func testAnyFocusIdentityChangeBlocksSyntheticInput() {
+        XCTAssertEqual(DeliveryPolicy.decision(expected: target, current: nil), .copyOnly)
+        XCTAssertEqual(
+            DeliveryPolicy.decision(
+                expected: target,
+                current: DeliveryTarget(
+                    processIdentifier: 99,
+                    bundleIdentifier: target.bundleIdentifier,
+                    windowTitle: target.windowTitle,
+                    focusedElement: target.focusedElement
+                )
+            ),
+            .copyOnly
+        )
+        XCTAssertEqual(
+            DeliveryPolicy.decision(
+                expected: target,
+                current: DeliveryTarget(
+                    processIdentifier: target.processIdentifier,
+                    bundleIdentifier: target.bundleIdentifier,
+                    windowTitle: "Other Document",
+                    focusedElement: target.focusedElement
+                )
+            ),
+            .copyOnly
+        )
+    }
+
+    func testOnlyTheLatestDeliveryGenerationCanRunDelayedEffects() {
+        var gate = DeliveryGenerationGate()
+        let stale = gate.begin()
+        let current = gate.begin()
+
+        XCTAssertFalse(gate.accepts(stale))
+        XCTAssertTrue(gate.accepts(current))
+        gate.invalidate(current)
+        XCTAssertFalse(gate.accepts(current))
     }
 }
 
