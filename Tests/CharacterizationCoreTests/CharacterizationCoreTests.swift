@@ -141,6 +141,394 @@ final class LiveAudioLevelNormalizerCharacterizationTests: XCTestCase {
     }
 }
 
+final class TemporaryAudioFileLeaseTests: XCTestCase {
+    private let fileURL = URL(fileURLWithPath: "/tmp/freeflow-recording.wav")
+
+    func testSuccessfulRecordingRetainsTheFileWithoutDeletingIt() {
+        var removedURLs: [URL] = []
+        var lease = TemporaryAudioFileLease(fileURL: fileURL)
+
+        let result = lease.finalize(
+            discardRequested: false,
+            recordedFrameCount: 1,
+            hasWriteError: false,
+            removeItem: { removedURLs.append($0) }
+        )
+
+        XCTAssertEqual(result.retainedURL, fileURL)
+        XCTAssertNil(result.cleanupError)
+        XCTAssertEqual(lease.fileURL, fileURL)
+        XCTAssertEqual(removedURLs, [])
+    }
+
+    func testCancellationDeletesTheOriginalURLExactlyOnce() {
+        var removedURLs: [URL] = []
+        var lease = TemporaryAudioFileLease(fileURL: fileURL)
+
+        let first = lease.finalize(
+            discardRequested: true,
+            recordedFrameCount: 100,
+            hasWriteError: false,
+            removeItem: { removedURLs.append($0) }
+        )
+        let second = lease.finalize(
+            discardRequested: true,
+            recordedFrameCount: 100,
+            hasWriteError: false,
+            removeItem: { removedURLs.append($0) }
+        )
+
+        XCTAssertNil(first.retainedURL)
+        XCTAssertNil(first.cleanupError)
+        XCTAssertNil(second.retainedURL)
+        XCTAssertNil(lease.fileURL)
+        XCTAssertEqual(removedURLs, [fileURL])
+    }
+
+    func testZeroFramesAndWriteFailureDiscardTheOriginalURL() {
+        var zeroFrameRemovals: [URL] = []
+        var zeroFrameLease = TemporaryAudioFileLease(fileURL: fileURL)
+        let zeroFrames = zeroFrameLease.finalize(
+            discardRequested: false,
+            recordedFrameCount: 0,
+            hasWriteError: false,
+            removeItem: { zeroFrameRemovals.append($0) }
+        )
+
+        var writeFailureRemovals: [URL] = []
+        var writeFailureLease = TemporaryAudioFileLease(fileURL: fileURL)
+        let writeFailure = writeFailureLease.finalize(
+            discardRequested: false,
+            recordedFrameCount: 100,
+            hasWriteError: true,
+            removeItem: { writeFailureRemovals.append($0) }
+        )
+
+        XCTAssertNil(zeroFrames.retainedURL)
+        XCTAssertNil(writeFailure.retainedURL)
+        XCTAssertEqual(zeroFrameRemovals, [fileURL])
+        XCTAssertEqual(writeFailureRemovals, [fileURL])
+    }
+
+    func testMissingFileProducesNoRetainedOrDiscardedURL() {
+        var removedURLs: [URL] = []
+        var lease = TemporaryAudioFileLease()
+        let result = lease.finalize(
+            discardRequested: true,
+            recordedFrameCount: 0,
+            hasWriteError: false,
+            removeItem: { removedURLs.append($0) }
+        )
+
+        XCTAssertNil(result.retainedURL)
+        XCTAssertNil(result.cleanupError)
+        XCTAssertEqual(removedURLs, [])
+    }
+
+    func testDeletionFailureRemainsOwnedAndCleanupCanRetry() {
+        enum TestError: Error { case deletionFailed }
+        var lease = TemporaryAudioFileLease(fileURL: fileURL)
+
+        let failed = lease.finalize(
+            discardRequested: true,
+            recordedFrameCount: 0,
+            hasWriteError: false,
+            removeItem: { _ in throw TestError.deletionFailed }
+        )
+
+        XCTAssertNotNil(failed.cleanupError)
+        XCTAssertEqual(lease.fileURL, fileURL)
+
+        var removedURLs: [URL] = []
+        XCTAssertNoThrow(try lease.cleanup { removedURLs.append($0) })
+        XCTAssertNil(lease.fileURL)
+        XCTAssertEqual(removedURLs, [fileURL])
+    }
+
+    func testCleanupRemovesASuccessfullyRetainedFileOnce() throws {
+        var removedURLs: [URL] = []
+        var lease = TemporaryAudioFileLease(fileURL: fileURL)
+        _ = lease.finalize(
+            discardRequested: false,
+            recordedFrameCount: 1,
+            hasWriteError: false,
+            removeItem: { removedURLs.append($0) }
+        )
+
+        try lease.cleanup { removedURLs.append($0) }
+        try lease.cleanup { removedURLs.append($0) }
+
+        XCTAssertEqual(removedURLs, [fileURL])
+        XCTAssertNil(lease.fileURL)
+    }
+
+    func testVerifiedRemovalTreatsAnAlreadyAbsentFileAsSuccess() {
+        var removeCallCount = 0
+
+        XCTAssertNoThrow(try TemporaryAudioFileRemoval.removeAndVerify(
+            fileURL,
+            fileExists: { _ in false },
+            removeItem: { _ in removeCallCount += 1 }
+        ))
+        XCTAssertEqual(removeCallCount, 0)
+    }
+
+    func testVerifiedRemovalRejectsAFileThatStillExistsAfterRemoval() {
+        XCTAssertThrowsError(try TemporaryAudioFileRemoval.removeAndVerify(
+            fileURL,
+            fileExists: { _ in true },
+            removeItem: { _ in }
+        )) { error in
+            XCTAssertEqual(error as? TemporaryAudioFileRemoval.Error, .fileStillExists(fileURL))
+        }
+    }
+
+    func testReconciliationSelectsOnlyOwnedRecordingFiles() {
+        let directory = URL(fileURLWithPath: "/tmp/freeflow", isDirectory: true)
+        let urls = [
+            directory.appendingPathComponent("recording-old.wav"),
+            directory.appendingPathComponent("recording-old.txt"),
+            directory.appendingPathComponent("foreign.wav"),
+            URL(fileURLWithPath: "/tmp/recording-outside.wav"),
+        ]
+
+        XCTAssertEqual(
+            TemporaryAudioFileRemoval.ownedRecordingURLs(in: directory, candidates: urls),
+            [directory.appendingPathComponent("recording-old.wav")]
+        )
+    }
+}
+
+final class RecordingLifecycleTests: XCTestCase {
+    func testCancelReservedStartInvalidatesDelayedBegin() throws {
+        var lifecycle = RecordingLifecycle()
+        let session = try XCTUnwrap(lifecycle.reserveStart())
+
+        XCTAssertEqual(lifecycle.requestCancel(session), .cancelReserved)
+        XCTAssertEqual(lifecycle.beginStart(session), .ignore)
+        XCTAssertEqual(lifecycle.phase, .idle)
+    }
+
+    func testRepeatedStartIsRejectedWithoutDisturbingActiveSession() throws {
+        var lifecycle = RecordingLifecycle()
+        let first = try XCTUnwrap(lifecycle.reserveStart())
+
+        XCTAssertNil(lifecycle.reserveStart())
+        XCTAssertEqual(lifecycle.beginStart(first), .begin)
+        XCTAssertEqual(lifecycle.didStart(first), .accept)
+        XCTAssertNil(lifecycle.reserveStart())
+        XCTAssertTrue(lifecycle.acceptsEvents(for: first))
+    }
+
+    func testCancelDuringStartupMakesLateDidStartStopAndDiscard() throws {
+        var lifecycle = RecordingLifecycle()
+        let session = try XCTUnwrap(lifecycle.reserveStart())
+        XCTAssertEqual(lifecycle.beginStart(session), .begin)
+
+        XCTAssertEqual(lifecycle.requestCancel(session), .finish(.discard))
+        XCTAssertEqual(lifecycle.didStart(session), .stopAndDiscard)
+        XCTAssertEqual(lifecycle.dispositionForFinalization(session), .discard)
+    }
+
+    func testStopIsAcceptedExactlyOnce() throws {
+        var lifecycle = RecordingLifecycle()
+        let session = try XCTUnwrap(lifecycle.reserveStart())
+        XCTAssertEqual(lifecycle.beginStart(session), .begin)
+        XCTAssertEqual(lifecycle.didStart(session), .accept)
+
+        XCTAssertEqual(lifecycle.requestStop(session), .finish(.retain))
+        XCTAssertEqual(lifecycle.requestStop(session), .none)
+        XCTAssertEqual(lifecycle.didFinalize(session), .retain)
+        XCTAssertNil(lifecycle.didFinalize(session))
+        XCTAssertEqual(lifecycle.phase, .idle)
+    }
+
+    func testCancelCanUpgradePendingStopToDiscard() throws {
+        var lifecycle = RecordingLifecycle()
+        let session = try XCTUnwrap(lifecycle.reserveStart())
+        XCTAssertEqual(lifecycle.beginStart(session), .begin)
+        XCTAssertEqual(lifecycle.didStart(session), .accept)
+
+        XCTAssertEqual(lifecycle.requestStop(session), .finish(.retain))
+        XCTAssertEqual(lifecycle.requestCancel(session), .upgradeToDiscard)
+        XCTAssertEqual(lifecycle.dispositionForFinalization(session), .discard)
+        XCTAssertEqual(lifecycle.didFinalize(session), .discard)
+    }
+
+    func testStaleEventsCannotAffectReplacementSession() throws {
+        var lifecycle = RecordingLifecycle()
+        let first = try XCTUnwrap(lifecycle.reserveStart())
+        XCTAssertEqual(lifecycle.requestCancel(first), .cancelReserved)
+
+        let second = try XCTUnwrap(lifecycle.reserveStart())
+        XCTAssertNotEqual(first, second)
+        XCTAssertEqual(lifecycle.beginStart(second), .begin)
+        XCTAssertEqual(lifecycle.didStart(second), .accept)
+
+        XCTAssertEqual(lifecycle.didStart(first), .ignore)
+        XCTAssertEqual(lifecycle.requestStop(first), .none)
+        XCTAssertEqual(lifecycle.requestCancel(first), .none)
+        XCTAssertFalse(lifecycle.acceptsEvents(for: first))
+        XCTAssertTrue(lifecycle.acceptsEvents(for: second))
+    }
+
+    func testStartupFailureFinalizesOnlyMatchingSession() throws {
+        var lifecycle = RecordingLifecycle()
+        let session = try XCTUnwrap(lifecycle.reserveStart())
+        XCTAssertEqual(lifecycle.beginStart(session), .begin)
+
+        XCTAssertEqual(lifecycle.failStart(session), .discard)
+        XCTAssertEqual(lifecycle.phase, .idle)
+        XCTAssertNil(lifecycle.failStart(session))
+    }
+
+    func testActiveSessionIDTracksEveryNonIdlePhase() throws {
+        var lifecycle = RecordingLifecycle()
+        let session = try XCTUnwrap(lifecycle.reserveStart())
+        XCTAssertEqual(lifecycle.activeSessionID, session)
+        _ = lifecycle.beginStart(session)
+        XCTAssertEqual(lifecycle.activeSessionID, session)
+        _ = lifecycle.didStart(session)
+        XCTAssertEqual(lifecycle.activeSessionID, session)
+        _ = lifecycle.requestStop(session)
+        XCTAssertEqual(lifecycle.activeSessionID, session)
+        _ = lifecycle.didFinalize(session)
+        XCTAssertNil(lifecycle.activeSessionID)
+    }
+}
+
+final class ShortcutMonitoringShutdownPolicyTests: XCTestCase {
+    func testPendingStartIsCancelledBeforeBackendAndCallbacks() {
+        let plan = ShortcutMonitoringShutdownPolicy.plan(
+            pendingStart: true,
+            isRecording: false,
+            isTranscribing: false
+        )
+
+        XCTAssertEqual(plan, [
+            .cancelPendingStart,
+            .resetShortcutSession,
+            .stopBackend,
+            .clearCallbacks,
+        ])
+    }
+
+    func testRecordingIsCancelledBeforeBackendAndCallbacks() {
+        let plan = ShortcutMonitoringShutdownPolicy.plan(
+            pendingStart: false,
+            isRecording: true,
+            isTranscribing: false
+        )
+
+        XCTAssertEqual(plan, [
+            .cancelRecording,
+            .stopBackend,
+            .clearCallbacks,
+        ])
+    }
+
+    func testTranscriptionCancellationWinsOverRecordingState() {
+        let plan = ShortcutMonitoringShutdownPolicy.plan(
+            pendingStart: true,
+            isRecording: true,
+            isTranscribing: true
+        )
+
+        XCTAssertEqual(plan, [
+            .cancelPendingStart,
+            .cancelTranscription,
+            .stopBackend,
+            .clearCallbacks,
+        ])
+    }
+}
+
+final class OutputMuteInterruptionPolicyTests: XCTestCase {
+    func testPreviouslyMutedDeviceIsRememberedButNeverUnmuted() {
+        let snapshot = OutputMuteSnapshot(deviceID: 41, wasMuted: true)
+
+        XCTAssertEqual(OutputMuteInterruptionPolicy.beginAction(for: snapshot), .none)
+        XCTAssertEqual(
+            OutputMuteInterruptionPolicy.activeSnapshot(after: .none, snapshot: snapshot, succeeded: true),
+            snapshot
+        )
+        XCTAssertEqual(OutputMuteInterruptionPolicy.restoreAction(for: snapshot), .none)
+    }
+
+    func testKnownUnmutedDeviceIsMutedAndRestoredByOriginalID() {
+        let snapshot = OutputMuteSnapshot(deviceID: 41, wasMuted: false)
+        let begin = OutputMuteInterruptionPolicy.beginAction(for: snapshot)
+
+        XCTAssertEqual(begin, .setMuted(deviceID: 41, muted: true))
+        XCTAssertEqual(
+            OutputMuteInterruptionPolicy.activeSnapshot(after: begin, snapshot: snapshot, succeeded: true),
+            snapshot
+        )
+        XCTAssertEqual(
+            OutputMuteInterruptionPolicy.restoreAction(for: snapshot),
+            .setMuted(deviceID: 41, muted: false)
+        )
+    }
+
+    func testUnknownMuteReadAndFailedMuteCreateNoRestoration() {
+        XCTAssertEqual(OutputMuteInterruptionPolicy.beginAction(for: nil), .none)
+        XCTAssertNil(
+            OutputMuteInterruptionPolicy.activeSnapshot(
+                after: .setMuted(deviceID: 41, muted: true),
+                snapshot: OutputMuteSnapshot(deviceID: 41, wasMuted: false),
+                succeeded: false
+            )
+        )
+    }
+}
+
+final class AudioBufferWatchdogPolicyTests: XCTestCase {
+    func testNewBuffersAdvanceTheBaseline() {
+        XCTAssertEqual(
+            AudioBufferWatchdogPolicy.evaluate(
+                previousBufferCount: 3,
+                currentBufferCount: 8,
+                interruptionDuration: nil,
+                maximumInterruptionDuration: 10
+            ),
+            .healthy(newBaseline: 8)
+        )
+    }
+
+    func testStoppedBuffersFailEvenAfterEarlierHealthyBuffers() {
+        XCTAssertEqual(
+            AudioBufferWatchdogPolicy.evaluate(
+                previousBufferCount: 8,
+                currentBufferCount: 8,
+                interruptionDuration: nil,
+                maximumInterruptionDuration: 10
+            ),
+            .fail
+        )
+    }
+
+    func testInterruptionWaitIsBounded() {
+        XCTAssertEqual(
+            AudioBufferWatchdogPolicy.evaluate(
+                previousBufferCount: 8,
+                currentBufferCount: 8,
+                interruptionDuration: 9,
+                maximumInterruptionDuration: 10
+            ),
+            .waitingForInterruption
+        )
+        XCTAssertEqual(
+            AudioBufferWatchdogPolicy.evaluate(
+                previousBufferCount: 8,
+                currentBufferCount: 8,
+                interruptionDuration: 10,
+                maximumInterruptionDuration: 10
+            ),
+            .fail
+        )
+    }
+}
+
 final class PipelineHistoryItemCharacterizationTests: XCTestCase {
     func testCompleteItemRoundTripsThroughJSON() throws {
         let id = UUID(uuidString: "E3E4B58B-E45D-4A0F-AEAE-89CF685B249F")!

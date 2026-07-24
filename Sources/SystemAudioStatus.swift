@@ -1,8 +1,8 @@
 import CoreAudio
 
 enum SystemAudioStatus {
-    static func isDefaultOutputMuted() -> Bool {
-        guard let deviceID = defaultOutputDeviceID() else { return false }
+    static func defaultOutputMuteSnapshot() -> OutputMuteSnapshot? {
+        guard let deviceID = defaultOutputDeviceID() else { return nil }
 
         var muteValue: UInt32 = 0
         var size = UInt32(MemoryLayout<UInt32>.size)
@@ -12,7 +12,7 @@ enum SystemAudioStatus {
             mElement: kAudioObjectPropertyElementMain
         )
 
-        guard AudioObjectHasProperty(deviceID, &address) else { return false }
+        guard AudioObjectHasProperty(deviceID, &address) else { return nil }
 
         let status = AudioObjectGetPropertyData(
             deviceID,
@@ -23,13 +23,11 @@ enum SystemAudioStatus {
             &muteValue
         )
 
-        guard status == noErr else { return false }
-        return muteValue == 1
+        guard status == noErr else { return nil }
+        return OutputMuteSnapshot(deviceID: deviceID, wasMuted: muteValue == 1)
     }
 
-    static func setDefaultOutputMuted(_ muted: Bool) -> Bool {
-        guard let deviceID = defaultOutputDeviceID() else { return false }
-
+    static func setOutputMuted(deviceID: AudioDeviceID, muted: Bool) -> Bool {
         var muteValue: UInt32 = muted ? 1 : 0
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyMute,

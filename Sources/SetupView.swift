@@ -93,6 +93,7 @@ struct SetupView: View {
     }
     @State private var testPhase: TestPhase = .idle
     @State private var testAudioRecorder: AudioRecorder? = nil
+    @State private var testAudioRecordingSessionID: RecordingSessionID? = nil
     @State private var testAudioLevel: Float = 0.0
     @State private var testTranscript: String = ""
     @State private var testError: String? = nil
@@ -1227,9 +1228,14 @@ struct SetupView: View {
                 }
                 do {
                     let recorder = AudioRecorder()
-                    recorder.onRecordingFailure = { [weak recorder] error in
+                    guard let sessionID = recorder.reserveRecording() else {
+                        throw AudioRecorderError.failedToStartCaptureSession("Recorder is busy.")
+                    }
+                    recorder.onRecordingFailure = { [weak recorder] callbackSessionID, error in
                         guard let recorder else { return }
                         Task { @MainActor in
+                            guard testAudioRecordingSessionID == callbackSessionID else { return }
+                            testAudioRecordingSessionID = nil
                             testAudioLevelCancellable?.cancel()
                             testAudioLevelCancellable = nil
                             testAudioLevel = 0.0
@@ -1242,8 +1248,12 @@ struct SetupView: View {
                             recorder.cleanup()
                         }
                     }
-                    try recorder.startRecording(deviceUID: appState.selectedMicrophoneID)
+                    try recorder.startRecording(
+                        sessionID: sessionID,
+                        deviceUID: appState.selectedMicrophoneID
+                    )
                     testAudioRecorder = recorder
+                    testAudioRecordingSessionID = sessionID
                     testError = nil
                     testAudioLevelCancellable = recorder.$audioLevel
                         .receive(on: DispatchQueue.main)
@@ -1262,7 +1272,10 @@ struct SetupView: View {
                 }
 
             case .stop:
-                guard testPhase == .recording, let recorder = testAudioRecorder else { return }
+                guard testPhase == .recording,
+                      let recorder = testAudioRecorder,
+                      let sessionID = testAudioRecordingSessionID else { return }
+                testAudioRecordingSessionID = nil
                 testAudioLevelCancellable?.cancel()
                 testAudioLevelCancellable = nil
                 testAudioLevel = 0.0
@@ -1271,7 +1284,7 @@ struct SetupView: View {
                 withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) {
                     testPhase = .transcribing
                 }
-                recorder.stopRecording { url in
+                recorder.stopRecording(sessionID: sessionID) { url in
                     guard let url else {
                         Task { @MainActor in
                             testHotkeyHarness.isTranscribing = false
@@ -1335,9 +1348,10 @@ struct SetupView: View {
         testHotkeyHarness.stop()
         testAudioLevelCancellable?.cancel()
         testAudioLevelCancellable = nil
-        if let recorder = testAudioRecorder, recorder.isRecording {
-            recorder.cancelRecording()
+        if let recorder = testAudioRecorder, let sessionID = testAudioRecordingSessionID {
+            recorder.cancelRecording(sessionID: sessionID)
         }
+        testAudioRecordingSessionID = nil
         testAudioRecorder = nil
     }
 
@@ -1350,9 +1364,10 @@ struct SetupView: View {
         testHotkeyHarness.isTranscribing = false
         testHotkeyHarness.resetSession()
         if let recorder = testAudioRecorder {
-            if recorder.isRecording {
-                recorder.cancelRecording()
+            if let sessionID = testAudioRecordingSessionID {
+                recorder.cancelRecording(sessionID: sessionID)
             }
+            testAudioRecordingSessionID = nil
             testAudioRecorder = nil
         }
     }

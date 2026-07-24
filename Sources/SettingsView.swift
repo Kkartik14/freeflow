@@ -1356,7 +1356,7 @@ struct GeneralSettingsView: View {
 
             HStack(spacing: 8) {
                 Button("Preview") {
-                    let muted = SystemAudioStatus.isDefaultOutputMuted()
+                    let muted = SystemAudioStatus.defaultOutputMuteSnapshot()?.wasMuted ?? false
                     let volume = SystemAudioStatus.defaultOutputVolume()
                     withAnimation(.easeInOut(duration: 0.2)) {
                         showMutedHint = muted || (volume ?? 1) < 0.10

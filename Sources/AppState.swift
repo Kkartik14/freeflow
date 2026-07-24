@@ -194,10 +194,6 @@ private enum SessionIntent {
 }
 
 final class AppState: ObservableObject, @unchecked Sendable {
-    private enum ActiveAudioInterruption {
-        case muted(previouslyMuted: Bool)
-    }
-
     private let apiKeyStorageKey = "groq_api_key"
     private let apiBaseURLStorageKey = "api_base_url"
     private let transcriptionModelStorageKey = "transcription_model"
@@ -609,6 +605,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
     private let pipelineHistoryStore = PipelineHistoryStore()
     private let shortcutSessionController = DictationShortcutSessionController()
     private var activeRecordingTriggerMode: RecordingTriggerMode?
+    private var activeAudioRecordingSessionID: RecordingSessionID?
     private var currentSessionIntent: SessionIntent = .dictation
     private var pendingSelectionSnapshot: AppSelectionSnapshot?
     private var pendingManualCommandInvocation = false
@@ -616,7 +613,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
     private var pendingShortcutStartMode: RecordingTriggerMode?
     private var realtimeService: RealtimeTranscriptionService?
     private var automaticTerminationDisabled = false
-    private var activeAudioInterruption: ActiveAudioInterruption?
+    private var activeAudioInterruption: OutputMuteSnapshot?
     private var pendingOverlayDismissToken: UUID?
     private var shouldMonitorHotkeys = false
     private var isCapturingShortcut = false
@@ -1670,9 +1667,28 @@ final class AppState: ObservableObject, @unchecked Sendable {
     func stopHotkeyMonitoring() {
         shouldMonitorHotkeys = false
         hotkeyMonitoringErrorMessage = nil
-        hotkeyManager.onShortcutEvent = nil
-        hotkeyManager.onEscapeKeyPressed = nil
-        hotkeyManager.stop()
+        let effects = ShortcutMonitoringShutdownPolicy.plan(
+            pendingStart: pendingShortcutStartMode != nil || pendingShortcutStartTask != nil,
+            isRecording: activeAudioRecordingSessionID != nil || isRecording,
+            isTranscribing: isTranscribing
+        )
+        for effect in effects {
+            switch effect {
+            case .cancelPendingStart:
+                cancelPendingShortcutStart()
+            case .cancelRecording:
+                cancelActiveRecordingSession()
+            case .cancelTranscription:
+                cancelTranscription()
+            case .resetShortcutSession:
+                shortcutSessionController.reset()
+            case .stopBackend:
+                hotkeyManager.stop()
+            case .clearCallbacks:
+                hotkeyManager.onShortcutEvent = nil
+                hotkeyManager.onEscapeKeyPressed = nil
+            }
+        }
     }
 
     func suspendHotkeyMonitoringForShortcutCapture() {
@@ -1702,6 +1718,9 @@ final class AppState: ObservableObject, @unchecked Sendable {
     }
 
     private func restartHotkeyMonitoring() {
+        // A delayed start belongs to the old shortcut configuration. Letting it
+        // survive a backend restart can begin capture after the binding changed.
+        cancelPendingShortcutStart()
         guard shouldMonitorHotkeys, !isCapturingShortcut, !isAwaitingMicrophonePermission else {
             hotkeyManager.stop()
             return
@@ -1793,6 +1812,10 @@ final class AppState: ObservableObject, @unchecked Sendable {
     private func cancelToggleShortcutSession() {
         guard pendingShortcutStartMode == .toggle || activeRecordingTriggerMode == .toggle else { return }
 
+        cancelActiveRecordingSession()
+    }
+
+    private func cancelActiveRecordingSession() {
         cancelPendingShortcutStart()
         shortcutSessionController.reset()
         activeRecordingTriggerMode = nil
@@ -1811,7 +1834,10 @@ final class AppState: ObservableObject, @unchecked Sendable {
         statusText = "Cancelled"
         overlayManager.dismiss()
         tearDownRealtimeService()
-        audioRecorder.cancelRecording()
+        if let sessionID = activeAudioRecordingSessionID {
+            activeAudioRecordingSessionID = nil
+            audioRecorder.cancelRecording(sessionID: sessionID)
+        }
         restoreAudioInterruptionIfNeeded()
         endCriticalDictationActivity()
         refreshAvailableMicrophonesIfNeeded()
@@ -2140,24 +2166,31 @@ final class AppState: ObservableObject, @unchecked Sendable {
 
     private func applyAudioInterruptionIfNeeded() {
         guard dictationAudioInterruptionEnabled, activeAudioInterruption == nil else { return }
-
-        let wasMuted = SystemAudioStatus.isDefaultOutputMuted()
-        if wasMuted {
-            activeAudioInterruption = .muted(previouslyMuted: true)
-        } else if SystemAudioStatus.setDefaultOutputMuted(true) {
-            activeAudioInterruption = .muted(previouslyMuted: false)
+        let snapshot = SystemAudioStatus.defaultOutputMuteSnapshot()
+        let action = OutputMuteInterruptionPolicy.beginAction(for: snapshot)
+        let succeeded: Bool
+        switch action {
+        case .none:
+            succeeded = true
+        case .setMuted(let deviceID, let muted):
+            succeeded = SystemAudioStatus.setOutputMuted(deviceID: deviceID, muted: muted)
         }
+        activeAudioInterruption = OutputMuteInterruptionPolicy.activeSnapshot(
+            after: action,
+            snapshot: snapshot,
+            succeeded: succeeded
+        )
     }
 
     private func restoreAudioInterruptionIfNeeded() {
         guard let activeAudioInterruption else { return }
         self.activeAudioInterruption = nil
 
-        switch activeAudioInterruption {
-        case .muted(let previouslyMuted):
-            if !previouslyMuted {
-                _ = SystemAudioStatus.setDefaultOutputMuted(false)
-            }
+        switch OutputMuteInterruptionPolicy.restoreAction(for: activeAudioInterruption) {
+        case .none:
+            break
+        case .setMuted(let deviceID, let muted):
+            _ = SystemAudioStatus.setOutputMuted(deviceID: deviceID, muted: muted)
         }
     }
 
@@ -2175,6 +2208,13 @@ final class AppState: ObservableObject, @unchecked Sendable {
 
     private func beginRecording(triggerMode: RecordingTriggerMode) {
         os_log(.info, log: recordingLog, "beginRecording() entered")
+        guard let sessionID = audioRecorder.reserveRecording() else {
+            handleRecordingFailure(
+                AudioRecorderError.failedToStartCaptureSession("Another recording is still finishing.")
+            )
+            return
+        }
+        activeAudioRecordingSessionID = sessionID
         beginCriticalDictationActivity()
         clearPendingOverlayDismissToken()
         errorMessage = nil
@@ -2203,9 +2243,9 @@ final class AppState: ObservableObject, @unchecked Sendable {
 
         // Transition to waveform when first real audio arrives (any non-zero RMS)
         let deviceUID = selectedMicrophoneID
-        audioRecorder.onRecordingReady = { [weak self] in
+        audioRecorder.onRecordingReady = { [weak self] callbackSessionID in
             DispatchQueue.main.async {
-                guard let self else { return }
+                guard let self, self.activeAudioRecordingSessionID == callbackSessionID else { return }
                 self.cancelRecordingInitializationTimer()
                 os_log(.info, log: recordingLog, "first real audio — transitioning to waveform")
                 self.statusText = "Recording..."
@@ -2225,25 +2265,28 @@ final class AppState: ObservableObject, @unchecked Sendable {
                 self.playAlertSound(named: "Tink")
             }
         }
-        audioRecorder.onRecordingFailure = { [weak self] error in
+        audioRecorder.onRecordingFailure = { [weak self] callbackSessionID, error in
             DispatchQueue.main.async {
-                guard let self else { return }
+                guard let self, self.activeAudioRecordingSessionID == callbackSessionID else { return }
+                self.activeAudioRecordingSessionID = nil
                 self.cancelRecordingInitializationTimer()
                 self.handleRecordingFailure(error)
             }
         }
 
-        startRealtimeStreamingIfEnabled()
+        startRealtimeStreamingIfEnabled(sessionID: sessionID)
 
         // Start engine on background thread so UI isn't blocked
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
             let t0 = CFAbsoluteTimeGetCurrent()
             do {
-                try self.audioRecorder.startRecording(deviceUID: deviceUID)
+                try self.audioRecorder.startRecording(sessionID: sessionID, deviceUID: deviceUID)
                 os_log(.info, log: recordingLog, "audioRecorder.startRecording() done: %.3fms", (CFAbsoluteTimeGetCurrent() - t0) * 1000)
                 DispatchQueue.main.async {
-                    guard self.isRecording, self.activeRecordingTriggerMode != nil else { return }
+                    guard self.activeAudioRecordingSessionID == sessionID,
+                          self.isRecording,
+                          self.activeRecordingTriggerMode != nil else { return }
                     self.startContextCapture()
                     self.audioLevelCancellable = self.audioRecorder.$audioLevel
                         .receive(on: DispatchQueue.main)
@@ -2254,7 +2297,8 @@ final class AppState: ObservableObject, @unchecked Sendable {
             } catch {
                 DispatchQueue.main.async {
                     self.cancelRecordingInitializationTimer()
-                    guard self.isRecording || self.activeRecordingTriggerMode != nil else { return }
+                    guard self.activeAudioRecordingSessionID == sessionID else { return }
+                    self.activeAudioRecordingSessionID = nil
                     self.handleRecordingFailure(error)
                 }
             }
@@ -2262,6 +2306,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
     }
 
     private func handleRecordingFailure(_ error: Error) {
+        activeAudioRecordingSessionID = nil
         cancelRecordingInitializationTimer()
         audioRecorder.onRecordingReady = nil
         audioRecorder.onRecordingFailure = nil
@@ -2610,6 +2655,8 @@ final class AppState: ObservableObject, @unchecked Sendable {
     }
 
     private func stopAndTranscribe() {
+        guard let recordingSessionID = activeAudioRecordingSessionID else { return }
+        activeAudioRecordingSessionID = nil
         cancelPendingShortcutStart()
         cancelRecordingInitializationTimer()
         shortcutSessionController.reset()
@@ -2639,7 +2686,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
         errorMessage = nil
         playAlertSound(named: "Pop")
         overlayManager.showTranscribing()
-        audioRecorder.stopRecording { [weak self] fileURL in
+        guard audioRecorder.stopRecording(sessionID: recordingSessionID, completion: { [weak self] fileURL in
             guard let self else { return }
             guard let fileURL else {
                 self.isTranscribing = false
@@ -2873,6 +2920,14 @@ final class AppState: ObservableObject, @unchecked Sendable {
                     }
                 }
             }
+        }) else {
+            isTranscribing = false
+            endCriticalDictationActivity()
+            errorMessage = "Recording was no longer active."
+            statusText = "Error"
+            overlayManager.dismiss()
+            refreshAvailableMicrophonesIfNeeded()
+            return
         }
     }
 
@@ -2926,7 +2981,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
         }
     }
 
-    private func startRealtimeStreamingIfEnabled() {
+    private func startRealtimeStreamingIfEnabled(sessionID: RecordingSessionID) {
         guard realtimeStreamingEnabled else { return }
         let trimmedBase = resolvedTranscriptionBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedBase.isEmpty else {
@@ -2948,7 +3003,8 @@ final class AppState: ObservableObject, @unchecked Sendable {
             return
         }
         realtimeService = service
-        audioRecorder.onPCM16Samples = { [weak service] data in
+        audioRecorder.onPCM16Samples = { [weak service] callbackSessionID, data in
+            guard callbackSessionID == sessionID else { return }
             service?.appendPCM16(data)
         }
     }
@@ -3069,7 +3125,10 @@ final class AppState: ObservableObject, @unchecked Sendable {
 
             // Permission errors are fatal — stop recording
             tearDownRealtimeService()
-            audioRecorder.cancelRecording()
+            if let sessionID = activeAudioRecordingSessionID {
+                activeAudioRecordingSessionID = nil
+                audioRecorder.cancelRecording(sessionID: sessionID)
+            }
             audioLevelCancellable?.cancel()
             audioLevelCancellable = nil
             contextCaptureTask?.cancel()
