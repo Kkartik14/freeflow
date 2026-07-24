@@ -2063,7 +2063,10 @@ struct RunLogView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Run Log")
                         .font(.headline)
-                    Text("Stored locally. Only the \(appState.maxPipelineHistoryCount) most recent runs are kept.")
+                    Text("Stored locally. The \(appState.maxPipelineHistoryCount) most recent runs may include raw and final text, captured context, prompts, screenshots, app/window details, and recording audio.")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                    Text("Deleting a run or clearing history also deletes its retained audio. Unlinked app-owned audio is quarantined for 7 days before verified deletion.")
                         .font(.caption)
                         .foregroundStyle(.tertiary)
                 }
@@ -2249,8 +2252,11 @@ struct RunLogEntryView: View {
 
                 VStack(alignment: .leading, spacing: 16) {
                     // Audio player
-                    if let audioFileName = item.audioFileName {
-                        let audioURL = AppState.audioStorageDirectory().appendingPathComponent(audioFileName)
+                    if let audioFileName = item.audioFileName,
+                       let audioURL = try? RetainedAudioStore.fileURL(
+                        for: audioFileName,
+                        in: AppState.audioStorageDirectory()
+                       ) {
                         AudioPlayerView(audioURL: audioURL)
                     } else {
                         HStack(spacing: 6) {

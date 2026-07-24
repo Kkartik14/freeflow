@@ -743,16 +743,40 @@ final class AppState: ObservableObject, @unchecked Sendable {
 
         let initialAccessibility = AXIsProcessTrusted()
         let initialScreenCapturePermission = CGPreflightScreenCaptureAccess()
+        var historyStartupErrors: [String] = []
         var removedAudioFileNames: [String] = []
         do {
             removedAudioFileNames = try pipelineHistoryStore.trim(to: maxPipelineHistoryCount)
         } catch {
-            print("Failed to trim pipeline history during init: \(error)")
+            historyStartupErrors.append("Unable to trim run history: \(error.localizedDescription)")
         }
         for audioFileName in removedAudioFileNames {
-            Self.deleteAudioFile(audioFileName)
+            if let deletionError = Self.deleteAudioFile(audioFileName) {
+                historyStartupErrors.append(deletionError)
+            }
         }
-        let savedHistory = pipelineHistoryStore.loadAllHistory()
+        let savedHistory: [PipelineHistoryItem]
+        var historyLoaded = false
+        do {
+            savedHistory = try pipelineHistoryStore.loadAllHistory()
+            historyLoaded = true
+        } catch {
+            savedHistory = []
+            historyStartupErrors.append("Unable to load run history: \(error.localizedDescription)")
+        }
+        if historyLoaded {
+            do {
+                let report = try RetainedAudioStore.reconcile(
+                    directory: Self.audioStorageDirectory(),
+                    referencedFileNames: Set(savedHistory.compactMap(\.audioFileName))
+                )
+                historyStartupErrors.append(contentsOf: report.failures)
+            } catch {
+                historyStartupErrors.append(
+                    "Unable to reconcile retained dictation audio: \(error.localizedDescription)"
+                )
+            }
+        }
 
         let selectedMicrophoneID = UserDefaults.standard.string(forKey: selectedMicrophoneStorageKey) ?? "default"
 
@@ -808,6 +832,9 @@ final class AppState: ObservableObject, @unchecked Sendable {
         self.hasScreenRecordingPermission = initialScreenCapturePermission
         self.launchAtLogin = SMAppService.mainApp.status == .enabled
         self.selectedMicrophoneID = selectedMicrophoneID
+        if !historyStartupErrors.isEmpty {
+            self.errorMessage = historyStartupErrors.joined(separator: "\n")
+        }
         self.precomputeMacros()
 
         refreshAvailableMicrophones()
@@ -1134,9 +1161,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         let appName = AppName.displayName
         let audioDir = appSupport.appendingPathComponent("\(appName)/audio", isDirectory: true)
-        if !FileManager.default.fileExists(atPath: audioDir.path) {
-            try? FileManager.default.createDirectory(at: audioDir, withIntermediateDirectories: true)
-        }
+        try? RetainedAudioStore.prepareDirectory(audioDir)
         return audioDir
     }
 
@@ -1181,38 +1206,42 @@ final class AppState: ObservableObject, @unchecked Sendable {
         }
     }
 
-    static func saveAudioFile(from tempURL: URL) -> SavedAudioFile? {
-        let fileName = UUID().uuidString + ".wav"
-        let destURL = audioStorageDirectory().appendingPathComponent(fileName)
-        do {
-            try FileManager.default.copyItem(at: tempURL, to: destURL)
-            return SavedAudioFile(fileName: fileName, fileURL: destURL)
-        } catch {
-            os_log(
-                .error,
-                log: recordingLog,
-                "failed to persist audio file %{public}@ from %{public}@ to %{public}@ : %{public}@",
-                fileName,
-                tempURL.path,
-                destURL.path,
-                error.localizedDescription
-            )
-            return nil
-        }
+    static func saveAudioFile(from tempURL: URL) throws -> SavedAudioFile {
+        let retainedAudio = try RetainedAudioStore.copy(
+            from: tempURL,
+            to: audioStorageDirectory()
+        )
+        return SavedAudioFile(
+            fileName: retainedAudio.fileName,
+            fileURL: retainedAudio.fileURL
+        )
     }
 
-    private static func deleteAudioFile(_ fileName: String) {
-        let fileURL = audioStorageDirectory().appendingPathComponent(fileName)
-        try? FileManager.default.removeItem(at: fileURL)
+    @discardableResult
+    private static func deleteAudioFile(_ fileName: String) -> String? {
+        do {
+            try RetainedAudioStore.remove(fileName: fileName, from: audioStorageDirectory())
+            return nil
+        } catch {
+            let message = "Unable to delete retained dictation audio \(fileName): \(error.localizedDescription)"
+            os_log(.error, log: recordingLog, "%{public}@", message)
+            return message
+        }
     }
 
     func clearPipelineHistory() {
         do {
             let removedAudioFileNames = try pipelineHistoryStore.clearAll()
+            var deletionErrors: [String] = []
             for audioFileName in removedAudioFileNames {
-                Self.deleteAudioFile(audioFileName)
+                if let deletionError = Self.deleteAudioFile(audioFileName) {
+                    deletionErrors.append(deletionError)
+                }
             }
             pipelineHistory = []
+            if !deletionErrors.isEmpty {
+                errorMessage = deletionErrors.joined(separator: "\n")
+            }
         } catch {
             errorMessage = "Unable to clear run history: \(error.localizedDescription)"
         }
@@ -1222,7 +1251,9 @@ final class AppState: ObservableObject, @unchecked Sendable {
         guard let index = pipelineHistory.firstIndex(where: { $0.id == id }) else { return }
         do {
             if let audioFileName = try pipelineHistoryStore.delete(id: id) {
-                Self.deleteAudioFile(audioFileName)
+                if let deletionError = Self.deleteAudioFile(audioFileName) {
+                    errorMessage = deletionError
+                }
             }
             pipelineHistory.remove(at: index)
         } catch {
@@ -1243,7 +1274,14 @@ final class AppState: ObservableObject, @unchecked Sendable {
 
         retryingItemIDs.insert(item.id)
 
-        let audioURL = Self.audioStorageDirectory().appendingPathComponent(audioFileName)
+        guard let audioURL = try? RetainedAudioStore.fileURL(
+            for: audioFileName,
+            in: Self.audioStorageDirectory()
+        ) else {
+            retryingItemIDs.remove(item.id)
+            errorMessage = "The saved audio reference is invalid."
+            return
+        }
         guard FileManager.default.fileExists(atPath: audioURL.path) else {
             retryingItemIDs.remove(item.id)
             errorMessage = "Audio file not found for retry."
@@ -1334,7 +1372,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
                     )
                     do {
                         try pipelineHistoryStore.update(updatedItem)
-                        pipelineHistory = pipelineHistoryStore.loadAllHistory()
+                        pipelineHistory = try pipelineHistoryStore.loadAllHistory()
                         let trimmedRetryTranscript = finalTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
                         if !trimmedRetryTranscript.isEmpty {
                             lastTranscript = trimmedRetryTranscript
@@ -1373,8 +1411,10 @@ final class AppState: ObservableObject, @unchecked Sendable {
                     )
                     do {
                         try pipelineHistoryStore.update(updatedItem)
-                        pipelineHistory = pipelineHistoryStore.loadAllHistory()
-                    } catch {}
+                        pipelineHistory = try pipelineHistoryStore.loadAllHistory()
+                    } catch {
+                        errorMessage = "Failed to save retry error state: \(error.localizedDescription)"
+                    }
                     retryingItemIDs.remove(item.id)
                 }
             }
@@ -1951,7 +1991,10 @@ final class AppState: ObservableObject, @unchecked Sendable {
         }
         audioRecorder.cleanup()
         if let transcribingAudioFileName {
-            Self.deleteAudioFile(transcribingAudioFileName)
+            if let deletionError = Self.deleteAudioFile(transcribingAudioFileName) {
+                errorMessage = deletionError
+                statusText = "Error"
+            }
             self.transcribingAudioFileName = nil
         }
         endCriticalDictationActivity()
@@ -2444,15 +2487,19 @@ final class AppState: ObservableObject, @unchecked Sendable {
         isTranscribing = false
         transcriptionTask?.cancel()
         transcriptionTask = nil
+        let recordingFailureMessage = formattedRecordingStartError(error)
+        var retainedAudioDeletionError: String?
         if let transcribingAudioFileName {
-            Self.deleteAudioFile(transcribingAudioFileName)
+            retainedAudioDeletionError = Self.deleteAudioFile(transcribingAudioFileName)
             self.transcribingAudioFileName = nil
         }
         activeRecordingTriggerMode = nil
         currentSessionIntent = .dictation
         shortcutSessionController.reset()
         endCriticalDictationActivity()
-        errorMessage = formattedRecordingStartError(error)
+        errorMessage = [recordingFailureMessage, retainedAudioDeletionError]
+            .compactMap { $0 }
+            .joined(separator: "\n")
         statusText = "Error"
         overlayManager.dismiss()
         refreshAvailableMicrophonesIfNeeded()
@@ -2843,7 +2890,20 @@ final class AppState: ObservableObject, @unchecked Sendable {
                 return
             }
 
-            let savedAudioFile = Self.saveAudioFile(from: fileURL)
+            let savedAudioFile: SavedAudioFile?
+            do {
+                savedAudioFile = try Self.saveAudioFile(from: fileURL)
+            } catch {
+                savedAudioFile = nil
+                self.errorMessage = "Unable to retain dictation audio: \(error.localizedDescription)"
+                os_log(
+                    .error,
+                    log: recordingLog,
+                    "failed to persist retained audio from %{public}@ : %{public}@",
+                    fileURL.path,
+                    error.localizedDescription
+                )
+            }
             let transcriptionFileURL = savedAudioFile?.fileURL ?? fileURL
             self.transcribingAudioFileName = savedAudioFile?.fileName
             self.statusText = "Transcribing..."
@@ -2864,7 +2924,10 @@ final class AppState: ObservableObject, @unchecked Sendable {
             self.transcriptionTask?.cancel()
             guard self.isTranscribing else {
                 if let savedAudioFile {
-                    Self.deleteAudioFile(savedAudioFile.fileName)
+                    if let deletionError = Self.deleteAudioFile(savedAudioFile.fileName) {
+                        self.errorMessage = deletionError
+                        self.statusText = "Error"
+                    }
                 }
                 self.transcribingAudioFileName = nil
                 activeRealtime?.cancel()
@@ -3097,10 +3160,14 @@ final class AppState: ObservableObject, @unchecked Sendable {
         let persistedSelectedText = intent.persistedSelectedText
         if let persistedSelectedText,
            !ContextTextPolicy.isValidEditSelection(persistedSelectedText) {
+            var cleanupError: String?
             if let audioFileName {
-                Self.deleteAudioFile(audioFileName)
+                cleanupError = Self.deleteAudioFile(audioFileName)
             }
-            errorMessage = "The Edit Mode selection exceeded the history size limit, so this run was not retained."
+            errorMessage = [
+                "The Edit Mode selection exceeded the history size limit, so this run was not retained.",
+                cleanupError
+            ].compactMap { $0 }.joined(separator: "\n")
             return
         }
         let boundedCapturedSelection = context.selectedText.map {
@@ -3129,14 +3196,45 @@ final class AppState: ObservableObject, @unchecked Sendable {
             contextBundleIdentifier: context.bundleIdentifier,
             contextWindowTitle: context.windowTitle
         )
+        let removedAudioFileNames: [String]
         do {
-            let removedAudioFileNames = try pipelineHistoryStore.append(newEntry, maxCount: maxPipelineHistoryCount)
-            for audioFileName in removedAudioFileNames {
-                Self.deleteAudioFile(audioFileName)
-            }
-            pipelineHistory = pipelineHistoryStore.loadAllHistory()
+            removedAudioFileNames = try RetainedAudioHistoryTransaction.commit(
+                audioFileName: audioFileName,
+                appendHistory: {
+                    try pipelineHistoryStore.append(
+                        newEntry,
+                        maxCount: maxPipelineHistoryCount
+                    )
+                },
+                compensateAudio: { fileName in
+                    try RetainedAudioStore.remove(
+                        fileName: fileName,
+                        from: Self.audioStorageDirectory()
+                    )
+                }
+            )
         } catch {
             errorMessage = "Unable to save run history entry: \(error.localizedDescription)"
+            return
+        }
+        var deletionErrors: [String] = []
+        for removedAudioFileName in removedAudioFileNames {
+            if let deletionError = Self.deleteAudioFile(removedAudioFileName) {
+                deletionErrors.append(deletionError)
+            }
+        }
+        do {
+            pipelineHistory = try pipelineHistoryStore.loadAllHistory()
+        } catch {
+            errorMessage = "Run history was saved but could not be reloaded: \(error.localizedDescription)"
+        }
+        if !deletionErrors.isEmpty {
+            let deletionMessage = deletionErrors.joined(separator: "\n")
+            if let currentError = errorMessage, !currentError.isEmpty {
+                errorMessage = currentError + "\n" + deletionMessage
+            } else {
+                errorMessage = deletionMessage
+            }
         }
     }
 

@@ -96,7 +96,7 @@ struct TestCaseExporter {
         // Audio
         var audioPath: String? = nil
         if let audioFileName = item.audioFileName {
-            let src = audioDirURL.appendingPathComponent(audioFileName)
+            let src = try RetainedAudioStore.fileURL(for: audioFileName, in: audioDirURL)
             guard fm.fileExists(atPath: src.path) else {
                 throw ExportError.missingAudioFile(audioFileName)
             }

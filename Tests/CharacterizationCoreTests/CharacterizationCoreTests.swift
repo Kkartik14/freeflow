@@ -1323,14 +1323,232 @@ final class PipelineHistoryItemCharacterizationTests: XCTestCase {
     }
 }
 
+final class RetainedAudioStoreTests: XCTestCase {
+    private enum InjectedError: Error {
+        case history
+        case cleanup
+    }
+
+    func testOwnershipRequiresCanonicalGeneratedUUIDWAVName() throws {
+        let identifier = UUID()
+        let owned = identifier.uuidString + ".wav"
+
+        XCTAssertTrue(RetainedAudioStore.isOwnedFileName(owned))
+        XCTAssertFalse(RetainedAudioStore.isOwnedFileName(identifier.uuidString.lowercased() + ".wav"))
+        XCTAssertFalse(RetainedAudioStore.isOwnedFileName("../\(owned)"))
+        XCTAssertFalse(RetainedAudioStore.isOwnedFileName(identifier.uuidString + ".txt"))
+        XCTAssertThrowsError(
+            try RetainedAudioStore.fileURL(
+                for: "../\(owned)",
+                in: URL(fileURLWithPath: "/tmp/audio", isDirectory: true)
+            )
+        )
+    }
+
+    func testCopyUsesRestrictivePermissionsAndVerifiedRemoval() throws {
+        let root = temporaryDirectory(prefix: "retained-audio-copy")
+        let source = root.appendingPathComponent("source.wav")
+        let retained = root.appendingPathComponent("retained", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try Data("audio".utf8).write(to: source)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let copied = try RetainedAudioStore.copy(from: source, to: retained)
+        let directoryAttributes = try FileManager.default.attributesOfItem(atPath: retained.path)
+        let fileAttributes = try FileManager.default.attributesOfItem(atPath: copied.fileURL.path)
+
+        XCTAssertEqual((directoryAttributes[.posixPermissions] as? NSNumber)?.intValue, 0o700)
+        XCTAssertEqual((fileAttributes[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+        XCTAssertEqual(try Data(contentsOf: copied.fileURL), Data("audio".utf8))
+
+        try RetainedAudioStore.remove(fileName: copied.fileName, from: retained)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: copied.fileURL.path))
+        XCTAssertNoThrow(try RetainedAudioStore.remove(fileName: copied.fileName, from: retained))
+    }
+
+    func testHistoryFailureCompensatesRetainedAudioAndReportsCleanupFailure() throws {
+        let fileName = UUID().uuidString + ".wav"
+        var compensatedNames: [String] = []
+
+        XCTAssertThrowsError(
+            try RetainedAudioHistoryTransaction.commit(
+                audioFileName: fileName,
+                appendHistory: { throw InjectedError.history },
+                compensateAudio: { compensatedNames.append($0) }
+            ) as Int
+        ) { error in
+            let transactionError = error as? RetainedAudioHistoryCommitError
+            XCTAssertNotNil(transactionError)
+            XCTAssertNil(transactionError?.compensationError)
+        }
+        XCTAssertEqual(compensatedNames, [fileName])
+
+        XCTAssertThrowsError(
+            try RetainedAudioHistoryTransaction.commit(
+                audioFileName: fileName,
+                appendHistory: { throw InjectedError.history },
+                compensateAudio: { _ in throw InjectedError.cleanup }
+            ) as Int
+        ) { error in
+            let message = error.localizedDescription
+            XCTAssertTrue(message.contains("History commit failed"))
+            XCTAssertTrue(message.contains("cleanup also failed"))
+        }
+    }
+
+    func testHistoryFailureRemovesActualCopiedAudio() throws {
+        let root = temporaryDirectory(prefix: "retained-audio-transaction")
+        let source = root.appendingPathComponent("source.wav")
+        let retained = root.appendingPathComponent("retained", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try Data("audio".utf8).write(to: source)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let copied = try RetainedAudioStore.copy(from: source, to: retained)
+
+        XCTAssertThrowsError(
+            try RetainedAudioHistoryTransaction.commit(
+                audioFileName: copied.fileName,
+                appendHistory: { throw InjectedError.history },
+                compensateAudio: {
+                    try RetainedAudioStore.remove(fileName: $0, from: retained)
+                }
+            ) as Int
+        )
+        XCTAssertFalse(FileManager.default.fileExists(atPath: copied.fileURL.path))
+    }
+
+    func testReconciliationPreservesReferencesAndForeignFilesWhileQuarantiningOrphans() throws {
+        let root = temporaryDirectory(prefix: "retained-audio-reconcile")
+        let quarantine = root.appendingPathComponent(
+            RetainedAudioStore.quarantineDirectoryName,
+            isDirectory: true
+        )
+        try RetainedAudioStore.prepareDirectory(quarantine)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let referenced = UUID().uuidString + ".wav"
+        let orphan = UUID().uuidString + ".wav"
+        let restore = UUID().uuidString + ".wav"
+        let expired = UUID().uuidString + ".wav"
+        let recent = UUID().uuidString + ".wav"
+        let symlinkName = UUID().uuidString + ".wav"
+        let now = Date(timeIntervalSince1970: 2_000_000_000)
+
+        try writeFixture(named: referenced, in: root)
+        try writeFixture(named: orphan, in: root)
+        try writeFixture(named: "foreign.wav", in: root)
+        try writeFixture(named: "foreign.txt", in: root)
+        try writeFixture(named: restore, in: quarantine)
+        try writeFixture(named: expired, in: quarantine)
+        try writeFixture(named: recent, in: quarantine)
+        try FileManager.default.setAttributes(
+            [.modificationDate: now.addingTimeInterval(-8 * 24 * 60 * 60)],
+            ofItemAtPath: quarantine.appendingPathComponent(expired).path
+        )
+        try FileManager.default.setAttributes(
+            [.modificationDate: now.addingTimeInterval(-60)],
+            ofItemAtPath: quarantine.appendingPathComponent(recent).path
+        )
+        try FileManager.default.createSymbolicLink(
+            at: root.appendingPathComponent(symlinkName),
+            withDestinationURL: root.appendingPathComponent("foreign.txt")
+        )
+
+        let report = try RetainedAudioStore.reconcile(
+            directory: root,
+            referencedFileNames: [referenced, restore],
+            now: now
+        )
+
+        XCTAssertEqual(report.restoredFileNames, [restore])
+        XCTAssertEqual(report.quarantinedFileNames, [orphan])
+        XCTAssertEqual(report.deletedFileNames, [expired])
+        XCTAssertTrue(report.failures.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent(referenced).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent(restore).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent("foreign.wav").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent("foreign.txt").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent(symlinkName).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: quarantine.appendingPathComponent(orphan).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: quarantine.appendingPathComponent(recent).path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: quarantine.appendingPathComponent(expired).path))
+        let referencedAttributes = try FileManager.default.attributesOfItem(
+            atPath: root.appendingPathComponent(referenced).path
+        )
+        XCTAssertEqual((referencedAttributes[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+    }
+
+    func testNewlyQuarantinedAudioIsNeverDeletedInTheSameRun() throws {
+        let root = temporaryDirectory(prefix: "retained-audio-new-quarantine")
+        try RetainedAudioStore.prepareDirectory(root)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let orphan = UUID().uuidString + ".wav"
+        try writeFixture(named: orphan, in: root)
+
+        let report = try RetainedAudioStore.reconcile(
+            directory: root,
+            referencedFileNames: [],
+            now: Date(),
+            quarantineRetentionInterval: 0
+        )
+
+        XCTAssertEqual(report.quarantinedFileNames, [orphan])
+        XCTAssertTrue(report.deletedFileNames.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(
+            atPath: root
+                .appendingPathComponent(RetainedAudioStore.quarantineDirectoryName)
+                .appendingPathComponent(orphan).path
+        ))
+    }
+
+    func testSymlinkedQuarantineDirectoryIsRejectedWithoutTouchingTarget() throws {
+        let root = temporaryDirectory(prefix: "retained-audio-symlink-root")
+        let outside = temporaryDirectory(prefix: "retained-audio-symlink-outside")
+        try RetainedAudioStore.prepareDirectory(root)
+        try RetainedAudioStore.prepareDirectory(outside)
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: outside)
+        }
+        let outsideAudio = UUID().uuidString + ".wav"
+        try writeFixture(named: outsideAudio, in: outside)
+        try FileManager.default.createSymbolicLink(
+            at: root.appendingPathComponent(RetainedAudioStore.quarantineDirectoryName),
+            withDestinationURL: outside
+        )
+
+        XCTAssertThrowsError(try RetainedAudioStore.reconcile(
+            directory: root,
+            referencedFileNames: [],
+            now: Date(timeIntervalSince1970: 2_000_000_000),
+            quarantineRetentionInterval: 0
+        ))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outside.appendingPathComponent(outsideAudio).path))
+    }
+
+    private func temporaryDirectory(prefix: String) -> URL {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
+    }
+
+    private func writeFixture(named fileName: String, in directory: URL) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try Data(fileName.utf8).write(to: directory.appendingPathComponent(fileName))
+    }
+}
+
 final class PipelineHistoryStoreCharacterizationTests: XCTestCase {
-    func testFreshInMemoryStoreIsEmptyAndIsolatedFromAnotherStore() {
+    private struct InjectedFailure: LocalizedError {
+        var errorDescription: String? { "injected failure" }
+    }
+
+    func testFreshInMemoryStoreIsEmptyAndIsolatedFromAnotherStore() throws {
         let first = PipelineHistoryStore(storage: .inMemory)
         let second = PipelineHistoryStore(storage: .inMemory)
 
         XCTAssertNoThrow(try first.append(makeItem(index: 1), maxCount: 10))
-        XCTAssertEqual(first.loadAllHistory().map(\.rawTranscript), ["raw-1"])
-        XCTAssertTrue(second.loadAllHistory().isEmpty)
+        XCTAssertEqual(try first.loadAllHistory().map(\.rawTranscript), ["raw-1"])
+        XCTAssertTrue(try second.loadAllHistory().isEmpty)
     }
 
     func testAppendRoundTripsEveryPersistedField() throws {
@@ -1338,7 +1556,7 @@ final class PipelineHistoryStoreCharacterizationTests: XCTestCase {
         let original = makeItem(index: 7, audioFileName: "seven.wav")
 
         XCTAssertEqual(try store.append(original, maxCount: 10), [])
-        let loaded = try XCTUnwrap(store.loadAllHistory().first)
+        let loaded = try XCTUnwrap(try store.loadAllHistory().first)
 
         XCTAssertEqual(loaded.intent, original.intent)
         XCTAssertEqual(loaded.selectedText, original.selectedText)
@@ -1369,7 +1587,7 @@ final class PipelineHistoryStoreCharacterizationTests: XCTestCase {
         _ = try store.append(makeItem(index: 3), maxCount: 10)
         _ = try store.append(makeItem(index: 2), maxCount: 10)
 
-        XCTAssertEqual(store.loadAllHistory().map(\.rawTranscript), ["raw-3", "raw-2", "raw-1"])
+        XCTAssertEqual(try store.loadAllHistory().map(\.rawTranscript), ["raw-3", "raw-2", "raw-1"])
     }
 
     func testAppendTrimsOldestRowsAndReturnsTheirAudioNames() throws {
@@ -1380,7 +1598,7 @@ final class PipelineHistoryStoreCharacterizationTests: XCTestCase {
         let dropped = try store.append(makeItem(index: 3, audioFileName: "three.wav"), maxCount: 2)
 
         XCTAssertEqual(dropped, ["one.wav"])
-        XCTAssertEqual(store.loadAllHistory().map(\.rawTranscript), ["raw-3", "raw-2"])
+        XCTAssertEqual(try store.loadAllHistory().map(\.rawTranscript), ["raw-3", "raw-2"])
     }
 
     func testDeleteReturnsAudioNameAndMissingDeleteIsInert() throws {
@@ -1390,7 +1608,7 @@ final class PipelineHistoryStoreCharacterizationTests: XCTestCase {
 
         XCTAssertEqual(try store.delete(id: item.id), "one.wav")
         XCTAssertNil(try store.delete(id: UUID()))
-        XCTAssertTrue(store.loadAllHistory().isEmpty)
+        XCTAssertTrue(try store.loadAllHistory().isEmpty)
     }
 
     func testClearAndNonpositiveTrimReturnOwnedAudioNames() throws {
@@ -1400,14 +1618,14 @@ final class PipelineHistoryStoreCharacterizationTests: XCTestCase {
         _ = try store.append(makeItem(index: 3, audioFileName: "three.wav"), maxCount: 10)
 
         XCTAssertEqual(try store.trim(to: 0), ["three.wav", "one.wav"])
-        XCTAssertTrue(store.loadAllHistory().isEmpty)
+        XCTAssertTrue(try store.loadAllHistory().isEmpty)
 
         _ = try store.append(makeItem(index: 4, audioFileName: "four.wav"), maxCount: 10)
         XCTAssertEqual(try store.trim(to: -1), ["four.wav"])
-        XCTAssertTrue(store.loadAllHistory().isEmpty)
+        XCTAssertTrue(try store.loadAllHistory().isEmpty)
     }
 
-    func testHistoryRejectsOversizedSensitiveSelections() {
+    func testHistoryRejectsOversizedSensitiveSelections() throws {
         let store = PipelineHistoryStore(storage: .inMemory)
         let oversizedEdit = String(
             repeating: "x",
@@ -1451,7 +1669,107 @@ final class PipelineHistoryStoreCharacterizationTests: XCTestCase {
             ),
             maxCount: 10
         ))
-        XCTAssertTrue(store.loadAllHistory().isEmpty)
+        XCTAssertTrue(try store.loadAllHistory().isEmpty)
+    }
+
+    func testPersistentLoadFailurePreservesTheOriginalSQLiteFileAndSurfaces() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let storeURL = directory.appendingPathComponent("PipelineHistory.sqlite")
+        let original = Data("preserve me".utf8)
+        try original.write(to: storeURL)
+
+        let store = PipelineHistoryStore(storage: .sqlite(storeURL)) { operation in
+            operation == .persistentStoreLoad ? InjectedFailure() : nil
+        }
+
+        XCTAssertThrowsError(try store.loadAllHistory())
+        XCTAssertThrowsError(try store.append(makeItem(index: 1), maxCount: 10))
+        XCTAssertEqual(try Data(contentsOf: storeURL), original)
+    }
+
+    func testInjectedLoadFailureIsNotReportedAsEmptyHistory() throws {
+        let store = PipelineHistoryStore(storage: .inMemory) { operation in
+            operation == .historyFetch ? InjectedFailure() : nil
+        }
+        _ = try store.append(makeItem(index: 1), maxCount: 10)
+
+        XCTAssertThrowsError(try store.loadAllHistory())
+    }
+
+    func testAppendSaveFailureRollsBackTheEntry() throws {
+        var shouldFailSave = true
+        let store = PipelineHistoryStore(storage: .inMemory) { operation in
+            operation == .save && shouldFailSave ? InjectedFailure() : nil
+        }
+
+        XCTAssertThrowsError(try store.append(makeItem(index: 1), maxCount: 10))
+        shouldFailSave = false
+        XCTAssertTrue(try store.loadAllHistory().isEmpty)
+    }
+
+    func testAppendAndTrimSaveFailureRollsBackInsertionAndOldRowDeletion() throws {
+        var shouldFailSave = false
+        let store = PipelineHistoryStore(storage: .inMemory) { operation in
+            operation == .save && shouldFailSave ? InjectedFailure() : nil
+        }
+        _ = try store.append(makeItem(index: 1, audioFileName: "one.wav"), maxCount: 2)
+        _ = try store.append(makeItem(index: 2, audioFileName: "two.wav"), maxCount: 2)
+
+        shouldFailSave = true
+        XCTAssertThrowsError(
+            try store.append(makeItem(index: 3, audioFileName: "three.wav"), maxCount: 2)
+        )
+        shouldFailSave = false
+
+        let retained = try store.loadAllHistory()
+        XCTAssertEqual(retained.map(\.rawTranscript), ["raw-2", "raw-1"])
+        XCTAssertEqual(retained.compactMap(\.audioFileName), ["two.wav", "one.wav"])
+    }
+
+    func testTrimAndClearSaveFailuresRollBackStagedDeletions() throws {
+        var shouldFailSave = false
+        let store = PipelineHistoryStore(storage: .inMemory) { operation in
+            operation == .save && shouldFailSave ? InjectedFailure() : nil
+        }
+        _ = try store.append(makeItem(index: 1, audioFileName: "one.wav"), maxCount: 10)
+        _ = try store.append(makeItem(index: 2, audioFileName: "two.wav"), maxCount: 10)
+
+        shouldFailSave = true
+        XCTAssertThrowsError(try store.trim(to: 1))
+        shouldFailSave = false
+        XCTAssertEqual(try store.loadAllHistory().count, 2)
+
+        shouldFailSave = true
+        XCTAssertThrowsError(try store.clearAll())
+        shouldFailSave = false
+        XCTAssertEqual(try store.loadAllHistory().count, 2)
+    }
+
+    func testInjectedTrimAndClearFailuresLeaveHistoryIntact() throws {
+        var failMutation = false
+        let store = PipelineHistoryStore(storage: .inMemory) { operation in
+            operation == .mutationFetch && failMutation ? InjectedFailure() : nil
+        }
+        _ = try store.append(makeItem(index: 1), maxCount: 10)
+        _ = try store.append(makeItem(index: 2), maxCount: 10)
+        failMutation = true
+
+        XCTAssertThrowsError(try store.trim(to: 1))
+        XCTAssertThrowsError(try store.clearAll())
+        failMutation = false
+        XCTAssertEqual(try store.loadAllHistory().count, 2)
+    }
+
+    func testDuplicateIdentifiersAreRejectedWithoutReplacingHistory() throws {
+        let store = PipelineHistoryStore(storage: .inMemory)
+        let item = makeItem(index: 1)
+        _ = try store.append(item, maxCount: 10)
+
+        XCTAssertThrowsError(try store.append(item, maxCount: 10))
+        XCTAssertEqual(try store.loadAllHistory().count, 1)
     }
 
     private func makeItem(index: Int, audioFileName: String? = nil) -> PipelineHistoryItem {
