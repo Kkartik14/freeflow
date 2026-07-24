@@ -2644,19 +2644,23 @@ final class AppState: ObservableObject, @unchecked Sendable {
         fileURL: URL
     ) async throws -> String {
         if let realtimeService {
-            do {
-                try Task.checkCancellation()
-                return try await withTaskCancellationHandler {
-                    try await realtimeService.commitAndAwaitFinal()
-                } onCancel: {
+            return try await RealtimeFallbackCoordinator.resolve(
+                realtime: {
+                    try await withTaskCancellationHandler {
+                        try await realtimeService.commitAndAwaitFinal()
+                    } onCancel: {
+                        realtimeService.cancel()
+                    }
+                },
+                closeRealtime: {
+                    // Fence the failed realtime generation and close its socket
+                    // before file upload begins.
                     realtimeService.cancel()
+                },
+                fileFallback: {
+                    try await fileService.transcribe(fileURL: fileURL)
                 }
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                try Task.checkCancellation()
-                return try await fileService.transcribe(fileURL: fileURL)
-            }
+            )
         }
         return try await fileService.transcribe(fileURL: fileURL)
     }

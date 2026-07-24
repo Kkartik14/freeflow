@@ -22,8 +22,15 @@ class TranscriptionService {
         Self.responseFormat(forModel: transcriptionModel)
     }
     private var transcriptionTimeoutSeconds: TimeInterval {
-        let override = UserDefaults.standard.double(forKey: "transcription_timeout_seconds")
-        return override > 0 ? override : 20
+        let defaults = UserDefaults.standard
+        let storedValue = defaults.object(forKey: "transcription_timeout_seconds") == nil
+            ? nil
+            : defaults.double(forKey: "transcription_timeout_seconds")
+        return BoundedTimeoutPreference.resolve(
+            storedValue,
+            defaultValue: 20,
+            allowedRange: 1...120
+        )
     }
 
     init(
@@ -329,23 +336,18 @@ class TranscriptionService {
     private let hallucinationNoSpeechThreshold = 0.1
 
     private func parseTranscript(from data: Data) throws -> String {
-        if let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let text = json["text"] as? String {
-            if isHallucination(text: text, json: json) {
-                return ""
-            }
-            return text
+        let text: String
+        do {
+            text = try TranscriptionResponseEnvelope.text(from: data)
+        } catch {
+            throw TranscriptionError.pollFailed("Invalid JSON transcription response")
         }
-
-        let plainText = String(data: data, encoding: .utf8) ?? ""
-        let text = plainText
-                .components(separatedBy: .newlines)
-                .joined(separator: " ")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else {
-            throw TranscriptionError.pollFailed("Invalid response")
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw TranscriptionError.pollFailed("Invalid JSON transcription response")
         }
-
+        if isHallucination(text: text, json: json) {
+            return ""
+        }
         return text
     }
 

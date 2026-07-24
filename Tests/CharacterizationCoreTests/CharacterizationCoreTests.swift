@@ -92,6 +92,211 @@ final class RealtimeEndpointCharacterizationTests: XCTestCase {
     }
 }
 
+final class RealtimeTranscriptionFinalizationTests: XCTestCase {
+    func testOnlyOneFinalWaiterCanOwnACommit() {
+        var state = RealtimeTranscriptionFinalizationState()
+
+        XCTAssertEqual(state.beginFinalWait(isConnected: true), .accepted)
+        XCTAssertEqual(state.beginFinalWait(isConnected: true), .failed(.secondFinalWaiter))
+    }
+
+    func testCompletionMustMatchTheCommittedItem() {
+        var state = RealtimeTranscriptionFinalizationState()
+        XCTAssertEqual(state.beginFinalWait(isConnected: true), .accepted)
+
+        XCTAssertEqual(state.receiveCommitted(itemID: "expected"), .pending)
+        XCTAssertEqual(
+            state.receiveCompleted(itemID: "stale", transcript: "stale transcript"),
+            .pending
+        )
+        XCTAssertEqual(
+            state.receiveCompleted(itemID: "expected", transcript: "final transcript"),
+            .completed("final transcript")
+        )
+    }
+
+    func testSendFailureTerminatesOnceAndLateCompletionIsIgnored() {
+        var state = RealtimeTranscriptionFinalizationState()
+        XCTAssertEqual(state.beginFinalWait(isConnected: true), .accepted)
+
+        XCTAssertEqual(
+            state.failSend(operation: "input_audio_buffer.commit", message: "offline"),
+            .failed(.sendFailed(operation: "input_audio_buffer.commit", message: "offline"))
+        )
+        XCTAssertEqual(state.receiveCommitted(itemID: "item"), .pending)
+        XCTAssertEqual(
+            state.receiveCompleted(itemID: "item", transcript: "late"),
+            .pending
+        )
+    }
+
+    func testTimeoutAndCancellationAreDistinctTerminalOutcomes() {
+        var timedOut = RealtimeTranscriptionFinalizationState()
+        XCTAssertEqual(timedOut.beginFinalWait(isConnected: true), .accepted)
+        XCTAssertEqual(
+            timedOut.timeout(.overall),
+            .failed(.timedOut(.overall))
+        )
+
+        var cancelled = RealtimeTranscriptionFinalizationState()
+        XCTAssertEqual(cancelled.beginFinalWait(isConnected: true), .accepted)
+        XCTAssertEqual(cancelled.cancel(), .failed(.cancelled))
+    }
+
+    func testPreWaitFailureAndCloseAreReturnedToTheOnlyWaiter() {
+        var sendFailed = RealtimeTranscriptionFinalizationState()
+        XCTAssertEqual(
+            sendFailed.failSend(operation: "session.update", message: "denied"),
+            .failed(.sendFailed(operation: "session.update", message: "denied"))
+        )
+        XCTAssertEqual(
+            sendFailed.beginFinalWait(isConnected: false),
+            .failed(.sendFailed(operation: "session.update", message: "denied"))
+        )
+
+        var closed = RealtimeTranscriptionFinalizationState()
+        XCTAssertEqual(closed.closeBeforeFinal(), .failed(.closedBeforeFinal))
+        XCTAssertEqual(
+            closed.beginFinalWait(isConnected: false),
+            .failed(.closedBeforeFinal)
+        )
+    }
+
+    func testServerErrorIsTerminalAndCannotBeOverwritten() {
+        var state = RealtimeTranscriptionFinalizationState()
+        XCTAssertEqual(state.beginFinalWait(isConnected: true), .accepted)
+        XCTAssertEqual(
+            state.failServer(code: "bad_request", message: "invalid audio"),
+            .failed(.serverError(code: "bad_request", message: "invalid audio"))
+        )
+        XCTAssertEqual(state.cancel(), .pending)
+    }
+
+    func testTimeoutPreferencesMustBeFiniteAndBounded() {
+        let defaults = RealtimeTranscriptionTimeouts.defaults
+        XCTAssertEqual(
+            RealtimeTranscriptionTimeouts.validated(
+                commitAcknowledgement: .nan,
+                idle: .infinity,
+                overall: -1
+            ),
+            defaults
+        )
+        XCTAssertEqual(
+            RealtimeTranscriptionTimeouts.validated(
+                commitAcknowledgement: 0.01,
+                idle: 500,
+                overall: 0
+            ),
+            defaults
+        )
+
+        let custom = RealtimeTranscriptionTimeouts.validated(
+            commitAcknowledgement: 4,
+            idle: 6,
+            overall: 30
+        )
+        XCTAssertEqual(custom.commitAcknowledgement, 4)
+        XCTAssertEqual(custom.idle, 6)
+        XCTAssertEqual(custom.overall, 30)
+
+        XCTAssertEqual(
+            BoundedTimeoutPreference.resolve(
+                .infinity,
+                defaultValue: 20,
+                allowedRange: 1...120
+            ),
+            20
+        )
+    }
+}
+
+private actor RealtimeFallbackEffectRecorder {
+    private var effects: [String] = []
+
+    func append(_ effect: String) {
+        effects.append(effect)
+    }
+
+    func snapshot() -> [String] {
+        effects
+    }
+}
+
+final class RealtimeFallbackCoordinatorTests: XCTestCase {
+    func testFailureClosesRealtimeBeforeStartingFileFallbackExactlyOnce() async throws {
+        let effects = RealtimeFallbackEffectRecorder()
+
+        let result = try await RealtimeFallbackCoordinator.resolve(
+            realtime: {
+                await effects.append("realtime")
+                throw URLError(.timedOut)
+            },
+            closeRealtime: {
+                await effects.append("close")
+            },
+            fileFallback: {
+                await effects.append("file")
+                return "fallback"
+            }
+        )
+
+        XCTAssertEqual(result, "fallback")
+        let snapshot = await effects.snapshot()
+        XCTAssertEqual(snapshot, ["realtime", "close", "file"])
+    }
+
+    func testCancellationClosesRealtimeAndNeverStartsFileFallback() async {
+        let effects = RealtimeFallbackEffectRecorder()
+
+        do {
+            _ = try await RealtimeFallbackCoordinator.resolve(
+                realtime: {
+                    await effects.append("realtime")
+                    throw CancellationError()
+                },
+                closeRealtime: {
+                    await effects.append("close")
+                },
+                fileFallback: {
+                    await effects.append("file")
+                    return "must not run"
+                }
+            )
+            XCTFail("Expected cancellation")
+        } catch is CancellationError {
+        } catch {
+            XCTFail("Expected CancellationError, got \(error)")
+        }
+
+        let snapshot = await effects.snapshot()
+        XCTAssertEqual(snapshot, ["realtime", "close"])
+    }
+}
+
+final class TranscriptionResponseEnvelopeTests: XCTestCase {
+    func testAcceptsAJSONTextEnvelope() throws {
+        let data = Data(#"{"text":"hello"}"#.utf8)
+        XCTAssertEqual(try TranscriptionResponseEnvelope.text(from: data), "hello")
+        XCTAssertEqual(
+            try TranscriptionResponseEnvelope.text(from: Data(#"{"text":""}"#.utf8)),
+            ""
+        )
+    }
+
+    func testRejectsMalformedSuccessfulBodies() {
+        for data in [
+            Data("plain response body".utf8),
+            Data(#"{"message":"ok"}"#.utf8),
+            Data(#"{"text":42}"#.utf8),
+            Data(#"["unexpected"]"#.utf8),
+            Data()
+        ] {
+            XCTAssertThrowsError(try TranscriptionResponseEnvelope.text(from: data))
+        }
+    }
+}
+
 final class LiveAudioLevelNormalizerCharacterizationTests: XCTestCase {
     func testSilenceIsGatedToZero() {
         var normalizer = LiveAudioLevelNormalizer()
