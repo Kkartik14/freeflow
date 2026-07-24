@@ -948,13 +948,16 @@ final class AudioRecorder: NSObject, ObservableObject, AVCaptureAudioDataOutputS
         os_log(.info, log: recordingLog, "stopRecording() called: %.3fms after start, %d buffers received", elapsed, count)
 
         sessionQueue.async {
-            guard let finalization = self.finalizeSessionLocked(sessionID) else { return }
+            let retainedURL = self.finalizeSessionLocked(sessionID)?.retainedURL
             DispatchQueue.main.async {
                 if self.lifecycleLock.withLock({ $0.activeSessionID == nil }) {
                     self.isRecording = false
                     self.audioLevel = 0.0
                 }
-                completion(finalization.retainedURL)
+                // The in-flight startup path may already have finalized this
+                // same session after observing stopAndDiscard. This is still
+                // the one accepted stop request, so its completion must fire.
+                completion(retainedURL)
             }
         }
         return true

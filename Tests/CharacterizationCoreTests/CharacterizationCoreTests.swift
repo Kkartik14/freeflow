@@ -394,6 +394,8 @@ final class RecordingLifecycleTests: XCTestCase {
 
         XCTAssertEqual(lifecycle.requestStop(session), .finish(.discard))
         XCTAssertEqual(lifecycle.didStart(session), .stopAndDiscard)
+        XCTAssertEqual(lifecycle.didFinalize(session), .discard)
+        XCTAssertNil(lifecycle.didFinalize(session))
     }
 
     func testStopIsAcceptedExactlyOnce() throws {
