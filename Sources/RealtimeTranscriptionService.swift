@@ -3,9 +3,59 @@ import os.log
 
 private let realtimeLog = OSLog(subsystem: "com.zachlatta.freeflow", category: "RealtimeTranscription")
 
+protocol RealtimeWebSocketTransport: AnyObject {
+    func resume()
+    func send(
+        _ message: URLSessionWebSocketTask.Message,
+        completionHandler: @escaping @Sendable (Error?) -> Void
+    )
+    func receive() async throws -> URLSessionWebSocketTask.Message
+    func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?)
+}
+
+extension URLSessionWebSocketTask: RealtimeWebSocketTransport {}
+
+protocol RealtimeTimeoutToken: AnyObject {
+    func cancel()
+}
+
+protocol RealtimeTimeoutScheduler: Sendable {
+    func schedule(
+        after delay: TimeInterval,
+        operation: @escaping @Sendable () -> Void
+    ) -> RealtimeTimeoutToken
+}
+
+private final class DispatchRealtimeTimeoutToken: RealtimeTimeoutToken, @unchecked Sendable {
+    private let workItem: DispatchWorkItem
+
+    init(workItem: DispatchWorkItem) {
+        self.workItem = workItem
+    }
+
+    func cancel() {
+        workItem.cancel()
+    }
+}
+
+private struct DispatchRealtimeTimeoutScheduler: RealtimeTimeoutScheduler {
+    func schedule(
+        after delay: TimeInterval,
+        operation: @escaping @Sendable () -> Void
+    ) -> RealtimeTimeoutToken {
+        let workItem = DispatchWorkItem(block: operation)
+        DispatchQueue.global(qos: .utility).asyncAfter(
+            deadline: .now() + delay,
+            execute: workItem
+        )
+        return DispatchRealtimeTimeoutToken(workItem: workItem)
+    }
+}
+
 enum RealtimeTranscriptionError: LocalizedError {
     case invalidBaseURL(String)
     case notConnected
+    case serviceAlreadyUsed
     case finalWaiterAlreadyRegistered
     case sendFailed(operation: String, message: String)
     case timedOut(RealtimeTranscriptionTimeoutStage)
@@ -18,6 +68,8 @@ enum RealtimeTranscriptionError: LocalizedError {
             return "Cannot derive a WebSocket URL from \(url)"
         case .notConnected:
             return "Realtime transcription socket is not connected"
+        case .serviceAlreadyUsed:
+            return "Realtime transcription service instances cannot be restarted"
         case .finalWaiterAlreadyRegistered:
             return "Realtime transcription already has a final-result waiter"
         case .sendFailed(let operation, let message):
@@ -41,35 +93,60 @@ final class RealtimeTranscriptionService: @unchecked Sendable {
     }
 
     private let config: Configuration
-    private let session: URLSession
     private let timeouts: RealtimeTranscriptionTimeouts
-    private var task: URLSessionWebSocketTask?
+    private let socketFactory: @Sendable (URLRequest) -> RealtimeWebSocketTransport
+    private let timeoutScheduler: RealtimeTimeoutScheduler
+    private let maximumPendingSendBytes: Int
+    private var task: RealtimeWebSocketTransport?
     private var receiveTask: Task<Void, Never>?
 
     private let stateQueue = DispatchQueue(label: "com.zachlatta.freeflow.realtime.state")
     private var runID: UUID?
     private var finalization = RealtimeTranscriptionFinalizationState()
     private var partialText = ""
+    private var partialUpdateHandler: ((String) -> Void)?
     private var finalContinuation: CheckedContinuation<String, Error>?
-    private var commitTimeout: DispatchWorkItem?
-    private var idleTimeout: DispatchWorkItem?
-    private var overallTimeout: DispatchWorkItem?
+    private var commitTimeout: RealtimeTimeoutToken?
+    private var idleTimeout: RealtimeTimeoutToken?
+    private var overallTimeout: RealtimeTimeoutToken?
     private var commitTimeoutID: UUID?
     private var idleTimeoutID: UUID?
     private var overallTimeoutID: UUID?
 
-    /// Published on the main queue as partial transcript updates. Every queued
-    /// publication revalidates the local socket generation before it can escape.
-    var onPartialUpdate: ((String) -> Void)?
+    private struct PendingSend {
+        let text: String
+        let operation: String
+        let runID: UUID
+        let byteCount: Int
+    }
+
+    private var pendingSends: [PendingSend] = []
+    private var pendingSendBytes = 0
+    private var sendInFlight = false
+
+    /// Published on the main queue as partial transcript updates. Storage is
+    /// synchronized because sample, URLSession, cancellation, and UI callbacks
+    /// can arrive on different executors.
+    var onPartialUpdate: ((String) -> Void)? {
+        get { stateQueue.sync { partialUpdateHandler } }
+        set { stateQueue.sync { partialUpdateHandler = newValue } }
+    }
 
     init(
         config: Configuration,
         session: URLSession = .shared,
-        timeouts: RealtimeTranscriptionTimeouts? = nil
+        timeouts: RealtimeTranscriptionTimeouts? = nil,
+        socketFactory: (@Sendable (URLRequest) -> RealtimeWebSocketTransport)? = nil,
+        timeoutScheduler: RealtimeTimeoutScheduler = DispatchRealtimeTimeoutScheduler(),
+        maximumPendingSendBytes: Int = 2 * 1_024 * 1_024
     ) {
         self.config = config
-        self.session = session
         self.timeouts = timeouts ?? Self.timeoutPreferences()
+        self.socketFactory = socketFactory ?? { request in
+            session.webSocketTask(with: request)
+        }
+        self.timeoutScheduler = timeoutScheduler
+        self.maximumPendingSendBytes = max(1, maximumPendingSendBytes)
     }
 
     // MARK: Lifecycle
@@ -88,16 +165,16 @@ final class RealtimeTranscriptionService: @unchecked Sendable {
             request.setValue("Bearer \(config.apiKey)", forHTTPHeaderField: "Authorization")
         }
 
-        let socket = session.webSocketTask(with: request)
+        let socket = socketFactory(request)
         let newRunID = UUID()
         let accepted = stateQueue.sync { () -> Bool in
-            guard task == nil, runID == nil else { return false }
+            guard task == nil, runID == nil, !finalization.isTerminal else { return false }
             task = socket
             runID = newRunID
             return true
         }
         guard accepted else {
-            throw RealtimeTranscriptionError.notConnected
+            throw RealtimeTranscriptionError.serviceAlreadyUsed
         }
 
         socket.resume()
@@ -115,7 +192,7 @@ final class RealtimeTranscriptionService: @unchecked Sendable {
             socket.cancel(with: .normalClosure, reason: nil)
             throw RealtimeTranscriptionError.notConnected
         }
-        sendSessionUpdate(runID: newRunID, socket: socket)
+        sendSessionUpdate()
     }
 
     /// Fence late events, cancel every timeout/receive operation, close the
@@ -133,19 +210,12 @@ final class RealtimeTranscriptionService: @unchecked Sendable {
 
     func appendPCM16(_ data: Data) {
         guard !data.isEmpty else { return }
-        let active: (UUID, URLSessionWebSocketTask)? = stateQueue.sync {
-            guard let runID, let task, !finalization.isTerminal else { return nil }
-            return (runID, task)
-        }
-        guard let (runID, socket) = active else { return }
-        send(
+        enqueueSend(
             [
                 "type": "input_audio_buffer.append",
                 "audio": data.base64EncodedString(),
             ],
-            operation: "input_audio_buffer.append",
-            runID: runID,
-            over: socket
+            operation: "input_audio_buffer.append"
         )
     }
 
@@ -156,7 +226,7 @@ final class RealtimeTranscriptionService: @unchecked Sendable {
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 var immediate: RealtimeTranscriptionFinalizationOutcome?
-                var active: (UUID, URLSessionWebSocketTask)?
+                var active: UUID?
                 stateQueue.sync {
                     let outcome = finalization.beginFinalWait(
                         isConnected: runID != nil && task != nil
@@ -164,8 +234,8 @@ final class RealtimeTranscriptionService: @unchecked Sendable {
                     switch outcome {
                     case .accepted:
                         finalContinuation = continuation
-                        if let runID, let task {
-                            active = (runID, task)
+                        if let runID, task != nil {
+                            active = runID
                         } else {
                             immediate = .failed(.notConnected)
                         }
@@ -178,17 +248,15 @@ final class RealtimeTranscriptionService: @unchecked Sendable {
                     resume(continuation, with: immediate)
                     return
                 }
-                guard let (runID, socket) = active else {
+                guard let runID = active else {
                     continuation.resume(throwing: RealtimeTranscriptionError.notConnected)
                     return
                 }
 
                 guard scheduleFinalTimeouts(runID: runID) else { return }
-                send(
+                enqueueSend(
                     ["type": "input_audio_buffer.commit"],
-                    operation: "input_audio_buffer.commit",
-                    runID: runID,
-                    over: socket
+                    operation: "input_audio_buffer.commit"
                 )
             }
         } onCancel: { [weak self] in
@@ -198,7 +266,7 @@ final class RealtimeTranscriptionService: @unchecked Sendable {
 
     // MARK: Receive loop
 
-    private func receiveLoop(runID: UUID, socket: URLSessionWebSocketTask) async {
+    private func receiveLoop(runID: UUID, socket: RealtimeWebSocketTransport) async {
         while !Task.isCancelled {
             let isCurrent = stateQueue.sync {
                 self.runID == runID && !finalization.isTerminal
@@ -306,52 +374,107 @@ final class RealtimeTranscriptionService: @unchecked Sendable {
     private func reportPartial(_ text: String, runID: UUID) {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            let isCurrent = self.stateQueue.sync {
-                self.runID == runID && !self.finalization.isTerminal
+            let handler: ((String) -> Void)? = self.stateQueue.sync {
+                guard self.runID == runID, !self.finalization.isTerminal else { return nil }
+                return self.partialUpdateHandler
             }
-            guard isCurrent else { return }
-            self.onPartialUpdate?(text)
+            handler?(text)
         }
     }
 
     // MARK: Sends and terminal transition
 
-    private func send(
+    private func enqueueSend(
         _ payload: [String: Any],
-        operation: String,
-        runID: UUID,
-        over socket: URLSessionWebSocketTask
+        operation: String
     ) {
-        let isCurrent = stateQueue.sync {
-            self.runID == runID && self.task === socket && !finalization.isTerminal
-        }
-        guard isCurrent else { return }
         guard let data = try? JSONSerialization.data(withJSONObject: payload),
               let text = String(data: data, encoding: .utf8) else {
-            handleSendFailure(
-                operation: operation,
-                message: "Could not encode request",
-                runID: runID
-            )
+            failCurrentSend(operation: operation, message: "Could not encode request")
             return
         }
-        socket.send(.string(text)) { [weak self] error in
-            guard let self, let error else { return }
-            os_log(.error, log: realtimeLog, "send failed: %{public}@", error.localizedDescription)
-            self.handleSendFailure(
+
+        var nextSend: PendingSend?
+        var overflow: (UUID, RealtimeTranscriptionFinalizationOutcome)?
+        stateQueue.sync {
+            guard let runID, task != nil, !finalization.isTerminal else { return }
+            let byteCount = data.count
+            guard byteCount <= maximumPendingSendBytes,
+                  pendingSendBytes <= maximumPendingSendBytes - byteCount else {
+                overflow = (
+                    runID,
+                    finalization.failSend(
+                        operation: operation,
+                        message: "Outbound realtime queue exceeded \(maximumPendingSendBytes) bytes"
+                    )
+                )
+                return
+            }
+            let pending = PendingSend(
+                text: text,
                 operation: operation,
-                message: error.localizedDescription,
-                runID: runID
+                runID: runID,
+                byteCount: byteCount
             )
+            pendingSends.append(pending)
+            pendingSendBytes += byteCount
+            if !sendInFlight {
+                sendInFlight = true
+                nextSend = pendingSends.removeFirst()
+            }
+        }
+        if let (runID, outcome) = overflow {
+            complete(outcome, runID: runID)
+        } else if let nextSend {
+            performSend(nextSend)
         }
     }
 
-    private func handleSendFailure(operation: String, message: String, runID: UUID) {
-        let outcome: RealtimeTranscriptionFinalizationOutcome? = stateQueue.sync {
-            guard self.runID == runID else { return nil }
-            return finalization.failSend(operation: operation, message: message)
+    private func performSend(_ pending: PendingSend) {
+        let socket: RealtimeWebSocketTransport? = stateQueue.sync {
+            guard runID == pending.runID, !finalization.isTerminal else { return nil }
+            return task
         }
-        if let outcome {
+        guard let socket else { return }
+        socket.send(.string(pending.text)) { [weak self] error in
+            self?.finishSend(pending, error: error)
+        }
+    }
+
+    private func finishSend(_ pending: PendingSend, error: Error?) {
+        var nextSend: PendingSend?
+        var failure: RealtimeTranscriptionFinalizationOutcome?
+        stateQueue.sync {
+            guard runID == pending.runID else { return }
+            pendingSendBytes = max(0, pendingSendBytes - pending.byteCount)
+            if let error {
+                os_log(.error, log: realtimeLog, "send failed: %{public}@", error.localizedDescription)
+                failure = finalization.failSend(
+                    operation: pending.operation,
+                    message: error.localizedDescription
+                )
+                pendingSends.removeAll()
+                pendingSendBytes = 0
+                sendInFlight = false
+            } else if pendingSends.isEmpty {
+                sendInFlight = false
+            } else {
+                nextSend = pendingSends.removeFirst()
+            }
+        }
+        if let failure {
+            complete(failure, runID: pending.runID)
+        } else if let nextSend {
+            performSend(nextSend)
+        }
+    }
+
+    private func failCurrentSend(operation: String, message: String) {
+        let failure: (UUID, RealtimeTranscriptionFinalizationOutcome)? = stateQueue.sync {
+            guard let runID else { return nil }
+            return (runID, finalization.failSend(operation: operation, message: message))
+        }
+        if let (runID, outcome) = failure {
             complete(outcome, runID: runID)
         }
     }
@@ -376,7 +499,7 @@ final class RealtimeTranscriptionService: @unchecked Sendable {
         runID: UUID
     ) -> (
         continuation: CheckedContinuation<String, Error>?,
-        socket: URLSessionWebSocketTask?,
+        socket: RealtimeWebSocketTransport?,
         receiveTask: Task<Void, Never>?
     )? {
         stateQueue.sync {
@@ -388,6 +511,9 @@ final class RealtimeTranscriptionService: @unchecked Sendable {
             task = nil
             let receiveTask = self.receiveTask
             self.receiveTask = nil
+            pendingSends.removeAll()
+            pendingSendBytes = 0
+            sendInFlight = false
             cancelTimeoutsLocked()
             return (continuation, socket, receiveTask)
         }
@@ -432,9 +558,15 @@ final class RealtimeTranscriptionService: @unchecked Sendable {
         let commitID = UUID()
         let idleID = UUID()
         let overallID = UUID()
-        let commit = timeoutWorkItem(.commitAcknowledgement, runID: runID, timeoutID: commitID)
-        let idle = timeoutWorkItem(.idle, runID: runID, timeoutID: idleID)
-        let overall = timeoutWorkItem(.overall, runID: runID, timeoutID: overallID)
+        let commit = timeoutScheduler.schedule(after: timeouts.commitAcknowledgement) { [weak self] in
+            self?.handleTimeout(.commitAcknowledgement, runID: runID, timeoutID: commitID)
+        }
+        let idle = timeoutScheduler.schedule(after: timeouts.idle) { [weak self] in
+            self?.handleTimeout(.idle, runID: runID, timeoutID: idleID)
+        }
+        let overall = timeoutScheduler.schedule(after: timeouts.overall) { [weak self] in
+            self?.handleTimeout(.overall, runID: runID, timeoutID: overallID)
+        }
         let accepted = stateQueue.sync { () -> Bool in
             guard self.runID == runID, !finalization.isTerminal else { return false }
             commitTimeout = commit
@@ -445,25 +577,20 @@ final class RealtimeTranscriptionService: @unchecked Sendable {
             overallTimeoutID = overallID
             return true
         }
-        guard accepted else { return false }
-        DispatchQueue.global(qos: .utility).asyncAfter(
-            deadline: .now() + timeouts.commitAcknowledgement,
-            execute: commit
-        )
-        DispatchQueue.global(qos: .utility).asyncAfter(
-            deadline: .now() + timeouts.idle,
-            execute: idle
-        )
-        DispatchQueue.global(qos: .utility).asyncAfter(
-            deadline: .now() + timeouts.overall,
-            execute: overall
-        )
+        guard accepted else {
+            commit.cancel()
+            idle.cancel()
+            overall.cancel()
+            return false
+        }
         return true
     }
 
     private func resetIdleTimeout(runID: UUID) {
         let replacementID = UUID()
-        let replacement = timeoutWorkItem(.idle, runID: runID, timeoutID: replacementID)
+        let replacement = timeoutScheduler.schedule(after: timeouts.idle) { [weak self] in
+            self?.handleTimeout(.idle, runID: runID, timeoutID: replacementID)
+        }
         let accepted = stateQueue.sync { () -> Bool in
             guard self.runID == runID, idleTimeout != nil, !finalization.isTerminal else {
                 return false
@@ -473,20 +600,8 @@ final class RealtimeTranscriptionService: @unchecked Sendable {
             idleTimeoutID = replacementID
             return true
         }
-        guard accepted else { return }
-        DispatchQueue.global(qos: .utility).asyncAfter(
-            deadline: .now() + timeouts.idle,
-            execute: replacement
-        )
-    }
-
-    private func timeoutWorkItem(
-        _ stage: RealtimeTranscriptionTimeoutStage,
-        runID: UUID,
-        timeoutID: UUID
-    ) -> DispatchWorkItem {
-        DispatchWorkItem { [weak self] in
-            self?.handleTimeout(stage, runID: runID, timeoutID: timeoutID)
+        if !accepted {
+            replacement.cancel()
         }
     }
 
@@ -547,7 +662,7 @@ final class RealtimeTranscriptionService: @unchecked Sendable {
 
     // MARK: Session configuration and URL derivation
 
-    private func sendSessionUpdate(runID: UUID, socket: URLSessionWebSocketTask) {
+    private func sendSessionUpdate() {
         var transcription: [String: Any] = [:]
         let model = config.model.trimmingCharacters(in: .whitespacesAndNewlines)
         if !model.isEmpty {
@@ -569,11 +684,9 @@ final class RealtimeTranscriptionService: @unchecked Sendable {
                 ],
             ],
         ]
-        send(
+        enqueueSend(
             ["type": "session.update", "session": session],
-            operation: "session.update",
-            runID: runID,
-            over: socket
+            operation: "session.update"
         )
     }
 
