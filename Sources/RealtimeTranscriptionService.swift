@@ -32,7 +32,7 @@ enum RealtimeTranscriptionError: LocalizedError {
     }
 }
 
-final class RealtimeTranscriptionService {
+final class RealtimeTranscriptionService: @unchecked Sendable {
     struct Configuration {
         let baseURL: String
         let apiKey: String
