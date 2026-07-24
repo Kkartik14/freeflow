@@ -1,20 +1,42 @@
 import Foundation
-import CoreData
+@preconcurrency import CoreData
 
 final class PipelineHistoryStore {
+    enum StorageLocation {
+        case applicationSupport
+        case sqlite(URL)
+        case inMemory
+    }
+
     private let container: NSPersistentContainer
     private let isStoreLoaded: Bool
+    private static let managedObjectModel = makeModel()
 
-    init() {
-        let model = Self.makeModel()
-        container = NSPersistentContainer(name: "PipelineHistory", managedObjectModel: model)
+    convenience init() {
+        self.init(storage: .applicationSupport)
+    }
+
+    init(storage: StorageLocation) {
+        container = NSPersistentContainer(
+            name: "PipelineHistory",
+            managedObjectModel: Self.managedObjectModel
+        )
 
         var storeURL: URL?
-        if let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
-            let appName = AppName.displayName
-            let baseURL = appSupport.appendingPathComponent(appName, isDirectory: true)
-            try? FileManager.default.createDirectory(at: baseURL, withIntermediateDirectories: true)
-            storeURL = baseURL.appendingPathComponent("PipelineHistory.sqlite")
+        switch storage {
+        case .applicationSupport:
+            if let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+                let appName = AppName.displayName
+                let baseURL = appSupport.appendingPathComponent(appName, isDirectory: true)
+                try? FileManager.default.createDirectory(at: baseURL, withIntermediateDirectories: true)
+                storeURL = baseURL.appendingPathComponent("PipelineHistory.sqlite")
+            }
+        case .sqlite(let url):
+            storeURL = url
+        case .inMemory:
+            let description = NSPersistentStoreDescription()
+            description.type = NSInMemoryStoreType
+            container.persistentStoreDescriptions = [description]
         }
 
         if let storeURL {
@@ -22,7 +44,7 @@ final class PipelineHistoryStore {
             description.shouldMigrateStoreAutomatically = true
             description.shouldInferMappingModelAutomatically = true
             container.persistentStoreDescriptions = [description]
-        } else {
+        } else if case .applicationSupport = storage {
             container.persistentStoreDescriptions = [NSPersistentStoreDescription()]
         }
 

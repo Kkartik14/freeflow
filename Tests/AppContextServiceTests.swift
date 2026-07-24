@@ -8,6 +8,7 @@ struct AppContextServiceTests {
         testNonStrippingModelPreservesExistingBehavior()
         testDeprecatedGroqModelsAreNotPredefined()
         testQwenCleanupDisablesReasoning()
+        testRealtimeEndpointProductionDelegation()
         print("AppContextServiceTests passed")
     }
 
@@ -72,6 +73,22 @@ struct AppContextServiceTests {
 
         expect(config.reasoningEffort == "none", "Qwen cleanup should disable reasoning")
         expect(config.includeReasoning == false, "Qwen cleanup should exclude reasoning output")
+    }
+
+    private static func testRealtimeEndpointProductionDelegation() {
+        let first = RealtimeTranscriptionService.deriveWebSocketURL(
+            baseURL: "https://api.example.com/proxy/v1",
+            model: "model-a",
+            language: "en"
+        )
+        let second = RealtimeTranscriptionService.deriveWebSocketURL(
+            baseURL: "https://api.example.com/proxy/v1",
+            model: "model-b",
+            language: nil
+        )
+
+        expectEqual(first?.absoluteString, "wss://api.example.com/proxy/v1/realtime?intent=transcription")
+        expectEqual(second?.absoluteString, first?.absoluteString ?? "")
     }
 
     private static func expectEqual(_ actual: String?, _ expected: String, file: StaticString = #file, line: UInt = #line) {
