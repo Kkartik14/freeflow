@@ -73,7 +73,7 @@ enum AudioRecorderError: LocalizedError {
 }
 
 final class AudioRecorder: NSObject, ObservableObject, AVCaptureAudioDataOutputSampleBufferDelegate {
-    private static let temporaryRecordingWorkspace: (directory: URL, lockFileDescriptor: Int32) = {
+    private static let temporaryRecordingWorkspace: (directory: URL, lockFileDescriptor: Int32)? = {
         func acquireExclusiveLock(for directory: URL) -> Int32? {
             let lockURL = directory.appendingPathComponent(".owner.lock")
             let descriptor = open(
@@ -141,20 +141,29 @@ final class AudioRecorder: NSObject, ObservableObject, AVCaptureAudioDataOutputS
             try? FileManager.default.removeItem(at: staleDirectory)
         }
         let currentProcessID = getpid()
-        let processDirectory = rootDirectory.appendingPathComponent(
-            "process-\(currentProcessID)-\(UUID().uuidString)",
-            isDirectory: true
-        )
-        try? FileManager.default.createDirectory(
-            at: processDirectory,
-            withIntermediateDirectories: true
-        )
-        let lockFileDescriptor = acquireExclusiveLock(for: processDirectory) ?? -1
-        return (processDirectory, lockFileDescriptor)
+        for _ in 0..<3 {
+            let processDirectory = rootDirectory.appendingPathComponent(
+                "process-\(currentProcessID)-\(UUID().uuidString)",
+                isDirectory: true
+            )
+            do {
+                try FileManager.default.createDirectory(
+                    at: processDirectory,
+                    withIntermediateDirectories: true
+                )
+            } catch {
+                continue
+            }
+            if let lockFileDescriptor = acquireExclusiveLock(for: processDirectory) {
+                return (processDirectory, lockFileDescriptor)
+            }
+            try? FileManager.default.removeItem(at: processDirectory)
+        }
+        return nil
     }()
 
-    private static var temporaryRecordingDirectory: URL {
-        temporaryRecordingWorkspace.directory
+    private static var temporaryRecordingDirectory: URL? {
+        temporaryRecordingWorkspace?.directory
     }
 
     private struct CaptureSource {
@@ -867,7 +876,13 @@ final class AudioRecorder: NSObject, ObservableObject, AVCaptureAudioDataOutputS
         let t0 = CFAbsoluteTimeGetCurrent()
         os_log(.info, log: recordingLog, "startRecording() entered")
 
-        let outputURL = Self.temporaryRecordingDirectory
+        guard let temporaryRecordingDirectory = Self.temporaryRecordingDirectory else {
+            _ = lifecycleLock.withLock { $0.failStart(sessionID) }
+            throw AudioRecorderError.failedToBeginFileRecording(
+                "Could not acquire exclusive ownership of the temporary recording workspace."
+            )
+        }
+        let outputURL = temporaryRecordingDirectory
             .appendingPathComponent("recording-\(UUID().uuidString).wav")
 
         do {

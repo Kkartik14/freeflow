@@ -2773,7 +2773,9 @@ final class AppState: ObservableObject, @unchecked Sendable {
                     let bootstrapTranscript = parsedTranscript.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !bootstrapTranscript.isEmpty {
                         await MainActor.run { [weak self] in
-                            self?.lastTranscript = bootstrapTranscript
+                            guard let self,
+                                  self.activeTranscriptionGeneration == transcriptionGeneration else { return }
+                            self.lastTranscript = bootstrapTranscript
                         }
                     }
                     let appContext: AppContext
@@ -2786,7 +2788,9 @@ final class AppState: ObservableObject, @unchecked Sendable {
                     }
                     try Task.checkCancellation()
                     await MainActor.run { [weak self] in
-                        self?.debugStatusMessage = "Running post-processing"
+                        guard let self,
+                              self.activeTranscriptionGeneration == transcriptionGeneration else { return }
+                        self.debugStatusMessage = "Running post-processing"
                     }
                     let result = await self.processTranscript(
                         parsedTranscript.transcript,
@@ -2891,7 +2895,10 @@ final class AppState: ObservableObject, @unchecked Sendable {
                     }
                 } catch is CancellationError {
                     await MainActor.run {
+                        guard self.activeTranscriptionGeneration == transcriptionGeneration else { return }
                         self.transcriptionTask = nil
+                        self.activeTranscriptionGeneration = nil
+                        self.isTranscribing = false
                         self.endCriticalDictationActivity()
                     }
                 } catch {
