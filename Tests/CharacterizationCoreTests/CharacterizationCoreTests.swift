@@ -345,6 +345,9 @@ final class ProviderEndpointTests: XCTestCase {
             "https://user:pass@api.example.com/v1",
             "https://api.example.com/v1#fragment",
             "https://api.example.com:99999/v1",
+            "https://api.example.com:999999999999999999999/v1",
+            "https://api.example.com:/v1",
+            "https://api.example.com:abc/v1",
             "https://api.example.com/%zz",
             "https://api.example.com/%",
             "https://api.example.com/%ＦＦ",
@@ -486,6 +489,67 @@ final class ProviderValidationCommitPolicyTests: XCTestCase {
     }
 }
 
+final class TargetedTextMutationTests: XCTestCase {
+    func testReplacesUTF16SelectionAndPlacesCursorAfterReplacement() {
+        let source = "Hello 👩🏽‍💻 world"
+        let selectedRange = (source as NSString).range(of: "👩🏽‍💻")
+        let mutation = TargetedTextMutation.replacingSelection(
+            in: source,
+            selectedRange: selectedRange,
+            with: "there"
+        )
+
+        XCTAssertEqual(mutation?.value, "Hello there world")
+        XCTAssertEqual(mutation?.cursorLocation, ("Hello there" as NSString).length)
+    }
+
+    func testRejectsInvalidOrOutOfBoundsSelections() {
+        XCTAssertNil(TargetedTextMutation.replacingSelection(
+            in: "hello",
+            selectedRange: NSRange(location: 6, length: 0),
+            with: "x"
+        ))
+        XCTAssertNil(TargetedTextMutation.replacingSelection(
+            in: "hello",
+            selectedRange: NSRange(location: NSNotFound, length: 0),
+            with: "x"
+        ))
+    }
+}
+
+final class ClipboardRetentionActionTests: XCTestCase {
+    func testAllSettingCombinationsHaveExplicitBehavior() {
+        XCTAssertEqual(
+            ClipboardRetentionAction.resolve(
+                preserveClipboard: true,
+                keepDictationInHistory: false
+            ),
+            .leaveUnchanged
+        )
+        XCTAssertEqual(
+            ClipboardRetentionAction.resolve(
+                preserveClipboard: true,
+                keepDictationInHistory: true
+            ),
+            .publishToHistoryAndRestore
+        )
+        XCTAssertEqual(
+            ClipboardRetentionAction.resolve(
+                preserveClipboard: false,
+                keepDictationInHistory: false
+            ),
+            .leaveTranscript(recordInHistory: false)
+        )
+        XCTAssertEqual(
+            ClipboardRetentionAction.resolve(
+                preserveClipboard: false,
+                keepDictationInHistory: true
+            ),
+            .leaveTranscript(recordInHistory: true)
+        )
+    }
+}
+
 final class DeliveryPolicyTests: XCTestCase {
     private let target = DeliveryTarget(
         focusIdentity: UUID(uuidString: "E9A562ED-179D-49D0-A6D9-B3A74D8810B7")!,
@@ -495,7 +559,8 @@ final class DeliveryPolicyTests: XCTestCase {
         focusedElement: .init(
             role: "AXTextArea",
             identifier: "editor",
-            frame: .init(x: 10, y: 20, width: 300, height: 200)
+            frame: .init(x: 10, y: 20, width: 300, height: 200),
+            selectionState: .init(location: 5, length: 0, valueDigest: "digest")
         )
     )
 
@@ -544,6 +609,27 @@ final class DeliveryPolicyTests: XCTestCase {
 
         XCTAssertEqual(
             DeliveryPolicy.decision(expected: target, current: replacement),
+            .copyOnly
+        )
+    }
+
+    func testSelectionOrEditorContentChangeBlocksDelivery() {
+        let changedElement = DeliveryFocusedElement(
+            role: target.focusedElement.role,
+            identifier: target.focusedElement.identifier,
+            frame: target.focusedElement.frame,
+            selectionState: .init(location: 8, length: 3, valueDigest: "changed")
+        )
+        let changedTarget = DeliveryTarget(
+            focusIdentity: target.focusIdentity,
+            processIdentifier: target.processIdentifier,
+            bundleIdentifier: target.bundleIdentifier,
+            windowTitle: target.windowTitle,
+            focusedElement: changedElement
+        )
+
+        XCTAssertEqual(
+            DeliveryPolicy.decision(expected: target, current: changedTarget),
             .copyOnly
         )
     }

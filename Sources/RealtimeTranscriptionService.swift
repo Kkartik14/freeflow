@@ -152,7 +152,6 @@ final class RealtimeTranscriptionService: @unchecked Sendable {
 
     init(
         config: Configuration,
-        session: URLSession? = nil,
         timeouts: RealtimeTranscriptionTimeouts? = nil,
         socketFactory: (@Sendable (URLRequest) -> RealtimeWebSocketTransport)? = nil,
         timeoutScheduler: RealtimeTimeoutScheduler = DispatchRealtimeTimeoutScheduler(),
@@ -165,7 +164,7 @@ final class RealtimeTranscriptionService: @unchecked Sendable {
             self.retainedSession = nil
             self.socketFactory = socketFactory
         } else {
-            let providerSession = session ?? ProviderURLSessionFactory.makeEphemeralSession(
+            let providerSession = ProviderURLSessionFactory.makeEphemeralSession(
                 timeout: resolvedTimeouts.overall
             )
             self.retainedSession = providerSession

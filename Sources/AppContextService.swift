@@ -1,6 +1,7 @@
 import Foundation
 import ApplicationServices
 import AppKit
+import CryptoKit
 
 struct AppSelectionSnapshot {
     let appName: String?
@@ -50,6 +51,12 @@ Return only two sentences, no labels, no markdown, no extra commentary.
         let focusedElement: AXUIElement
         let focusedWindow: AXUIElement
         let windowIdentifier: CGWindowID?
+    }
+    private struct FocusedTextSnapshot {
+        let value: String
+        let range: CFRange
+        let selectedText: String?
+        let state: DeliveryFocusedElement.SelectionState
     }
     private let deliveryIdentityLock = NSLock()
     private var deliveryElements: [UUID: RetainedDeliveryElements] = [:]
@@ -113,20 +120,27 @@ Return only two sentences, no labels, no markdown, no extra commentary.
                 deliveryTarget: nil
             )
         }
+        guard let textSnapshot = focusedTextSnapshot(from: focusedElement) else {
+            return AppSelectionSnapshot(
+                appName: frontmostApp.localizedName,
+                bundleIdentifier: frontmostApp.bundleIdentifier,
+                windowTitle: focusedWindowTitle(from: focusedWindow) ?? frontmostApp.localizedName,
+                selectedText: nil,
+                deliveryTarget: nil
+            )
+        }
         let windowTitle = focusedWindowTitle(from: focusedWindow) ?? frontmostApp.localizedName
         return AppSelectionSnapshot(
             appName: frontmostApp.localizedName,
             bundleIdentifier: frontmostApp.bundleIdentifier,
             windowTitle: windowTitle,
-            selectedText: accessibilityRawString(
-                from: focusedElement,
-                attribute: kAXSelectedTextAttribute as CFString
-            ),
+            selectedText: textSnapshot.selectedText,
             deliveryTarget: deliveryTarget(
                 for: frontmostApp,
                 windowTitle: windowTitle,
                 focusedElement: focusedElement,
-                focusedWindow: focusedWindow
+                focusedWindow: focusedWindow,
+                selectionState: textSnapshot.state
             )
         )
     }
@@ -140,12 +154,13 @@ Return only two sentences, no labels, no markdown, no extra commentary.
         ), let focusedWindow = accessibilityElement(
             from: appElement,
             attribute: kAXFocusedWindowAttribute as CFString
-        ) else { return nil }
+        ), let textSnapshot = focusedTextSnapshot(from: focusedElement) else { return nil }
         return deliveryTarget(
             for: frontmostApp,
             windowTitle: focusedWindowTitle(from: focusedWindow),
             focusedElement: focusedElement,
-            focusedWindow: focusedWindow
+            focusedWindow: focusedWindow,
+            selectionState: textSnapshot.state
         )
     }
 
@@ -167,7 +182,8 @@ Return only two sentences, no labels, no markdown, no extra commentary.
                 attribute: kAXFocusedWindowAttribute as CFString
               ),
               CFEqual(expectedElements.focusedElement, currentElement),
-              CFEqual(expectedElements.focusedWindow, currentWindow) else {
+              CFEqual(expectedElements.focusedWindow, currentWindow),
+              let textSnapshot = focusedTextSnapshot(from: currentElement) else {
             return nil
         }
         return deliveryTarget(
@@ -175,6 +191,7 @@ Return only two sentences, no labels, no markdown, no extra commentary.
             windowTitle: focusedWindowTitle(from: currentWindow),
             focusedElement: currentElement,
             focusedWindow: currentWindow,
+            selectionState: textSnapshot.state,
             focusIdentity: expected.focusIdentity,
             retainIdentity: false
         )
@@ -187,20 +204,52 @@ Return only two sentences, no labels, no markdown, no extra commentary.
               let focusedElement = retainedDeliveryElements(for: expected.focusIdentity)?.focusedElement else {
             return false
         }
-        var isSettable = DarwinBoolean(false)
-        guard AXUIElementIsAttributeSettable(
-            focusedElement,
-            kAXSelectedTextAttribute as CFString,
-            &isSettable
-        ) == .success,
-        isSettable.boolValue else {
+        guard let originalSnapshot = focusedTextSnapshot(from: focusedElement),
+              originalSnapshot.state == expected.focusedElement.selectionState,
+              let mutation = TargetedTextMutation.replacingSelection(
+                in: originalSnapshot.value,
+                selectedRange: NSRange(
+                    location: originalSnapshot.range.location,
+                    length: originalSnapshot.range.length
+                ),
+                with: text
+              ) else {
             return false
         }
-        return AXUIElementSetAttributeValue(
+        var valueIsSettable = DarwinBoolean(false)
+        var rangeIsSettable = DarwinBoolean(false)
+        guard AXUIElementIsAttributeSettable(
             focusedElement,
-            kAXSelectedTextAttribute as CFString,
-            text as CFTypeRef
-        ) == .success
+            kAXValueAttribute as CFString,
+            &valueIsSettable
+        ) == .success,
+        valueIsSettable.boolValue,
+        AXUIElementIsAttributeSettable(
+            focusedElement,
+            kAXSelectedTextRangeAttribute as CFString,
+            &rangeIsSettable
+        ) == .success,
+        rangeIsSettable.boolValue,
+        let currentSnapshot = focusedTextSnapshot(from: focusedElement),
+        currentSnapshot.value == originalSnapshot.value,
+        currentSnapshot.state == originalSnapshot.state else {
+            return false
+        }
+        guard AXUIElementSetAttributeValue(
+            focusedElement,
+            kAXValueAttribute as CFString,
+            mutation.value as CFTypeRef
+        ) == .success else {
+            return false
+        }
+        var cursorRange = CFRange(location: mutation.cursorLocation, length: 0)
+        guard let cursorValue = AXValueCreate(.cfRange, &cursorRange) else { return true }
+        _ = AXUIElementSetAttributeValue(
+            focusedElement,
+            kAXSelectedTextRangeAttribute as CFString,
+            cursorValue
+        )
+        return true
     }
 
     func performConfirmAction(matching expected: DeliveryTarget?) -> Bool {
@@ -506,6 +555,7 @@ Selected text: \(selectedText ?? "None")
         windowTitle: String?,
         focusedElement: AXUIElement,
         focusedWindow: AXUIElement,
+        selectionState: DeliveryFocusedElement.SelectionState,
         focusIdentity suppliedFocusIdentity: UUID? = nil,
         retainIdentity: Bool = true
     ) -> DeliveryTarget? {
@@ -563,7 +613,8 @@ Selected text: \(selectedText ?? "None")
             focusedElement: DeliveryFocusedElement(
                 role: role,
                 identifier: identifier,
-                frame: frame
+                frame: frame,
+                selectionState: selectionState
             )
         )
     }
@@ -613,11 +664,65 @@ Selected text: \(selectedText ?? "None")
         return trimmedText(stringValue)
     }
 
-    private func accessibilityRawString(from element: AXUIElement, attribute: CFString) -> String? {
+    private func accessibilityRawValueString(from element: AXUIElement) -> String? {
+        var value: CFTypeRef?
+        let result = AXUIElementCopyAttributeValue(
+            element,
+            kAXValueAttribute as CFString,
+            &value
+        )
+        guard result == .success, let stringValue = value as? String else { return nil }
+        return stringValue
+    }
+
+    private func focusedTextSnapshot(from element: AXUIElement) -> FocusedTextSnapshot? {
+        guard let value = accessibilityRawValueString(from: element),
+              value.utf8.count <= 1_000_000,
+              let range = accessibilityRange(
+                from: element,
+                attribute: kAXSelectedTextRangeAttribute as CFString
+              ),
+              range.location >= 0,
+              range.length >= 0,
+              NSMaxRange(NSRange(location: range.location, length: range.length))
+                <= (value as NSString).length else {
+            return nil
+        }
+        let selectedText: String?
+        if range.length > 0 {
+            selectedText = (value as NSString).substring(
+                with: NSRange(location: range.location, length: range.length)
+            )
+        } else {
+            selectedText = nil
+        }
+        let digest = SHA256.hash(data: Data(value.utf8))
+            .map { String(format: "%02x", $0) }
+            .joined()
+        return FocusedTextSnapshot(
+            value: value,
+            range: range,
+            selectedText: selectedText,
+            state: .init(
+                location: range.location,
+                length: range.length,
+                valueDigest: digest
+            )
+        )
+    }
+
+    private func accessibilityRange(from element: AXUIElement, attribute: CFString) -> CFRange? {
         var value: CFTypeRef?
         let result = AXUIElementCopyAttributeValue(element, attribute, &value)
-        guard result == .success, let stringValue = value as? String else { return nil }
-        return stringValue.isEmpty ? nil : stringValue
+        guard result == .success,
+              let rawValue = value,
+              CFGetTypeID(rawValue) == AXValueGetTypeID() else {
+            return nil
+        }
+        let axValue = unsafeBitCast(rawValue, to: AXValue.self)
+        var range = CFRange()
+        guard AXValueGetValue(axValue, .cfRange, &range) else { return nil }
+        return range
     }
 
     private func accessibilityPoint(from element: AXUIElement, attribute: CFString) -> CGPoint? {
@@ -717,18 +822,20 @@ Selected text: \(selectedText ?? "None")
                 return nil
             }
             let overlap = intersectionOverUnion(candidateBounds, focusedBounds)
-            guard overlap >= 0.85 else { return nil }
-            if let candidateName = trimmedText(windowInfo[kCGWindowName as String] as? String),
-               let focusedWindowTitle,
-               candidateName.caseInsensitiveCompare(focusedWindowTitle) != .orderedSame {
-                return nil
+            guard overlap >= 0.98 else { return nil }
+            if let focusedWindowTitle {
+                guard let candidateName = trimmedText(
+                    windowInfo[kCGWindowName as String] as? String
+                ), candidateName.caseInsensitiveCompare(focusedWindowTitle) == .orderedSame else {
+                    return nil
+                }
             }
             return (CGWindowID(windowID), overlap)
         }
         .sorted { $0.1 > $1.1 }
 
         guard let best = matches.first else { return nil }
-        if matches.count > 1, matches[1].1 == best.1 {
+        if matches.count > 1, best.1 - matches[1].1 < 0.02 {
             return nil
         }
         return best.0

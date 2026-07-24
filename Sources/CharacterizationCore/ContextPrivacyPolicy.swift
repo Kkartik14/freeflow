@@ -116,6 +116,7 @@ struct ProviderEndpoint: Equatable, Sendable {
         let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw ProviderEndpointError.empty }
         guard hasValidPercentEscapes(trimmed) else { throw ProviderEndpointError.malformed }
+        guard hasValidExplicitPort(trimmed) else { throw ProviderEndpointError.invalidPort }
         guard var components = URLComponents(string: trimmed),
               let scheme = components.scheme?.lowercased(),
               let host = components.host?.lowercased(),
@@ -218,11 +219,89 @@ struct ProviderEndpoint: Equatable, Sendable {
             return false
         }
     }
+
+    private static func hasValidExplicitPort(_ value: String) -> Bool {
+        guard let schemeSeparator = value.range(of: "://") else { return true }
+        let authorityStart = schemeSeparator.upperBound
+        let authorityEnd = value[authorityStart...].firstIndex { character in
+            character == "/" || character == "?" || character == "#"
+        } ?? value.endIndex
+        let authority = value[authorityStart..<authorityEnd]
+        guard !authority.isEmpty else { return true }
+
+        let rawPort: Substring?
+        if authority.first == "[" {
+            guard let closingBracket = authority.firstIndex(of: "]") else { return false }
+            let remainder = authority[authority.index(after: closingBracket)...]
+            if remainder.isEmpty { return true }
+            guard remainder.first == ":" else { return false }
+            rawPort = remainder.dropFirst()
+        } else if let colon = authority.lastIndex(of: ":") {
+            rawPort = authority[authority.index(after: colon)...]
+        } else {
+            return true
+        }
+
+        guard let rawPort, !rawPort.isEmpty,
+              rawPort.unicodeScalars.allSatisfy({ (48...57).contains($0.value) }),
+              let port = Int(rawPort),
+              (1...65_535).contains(port) else {
+            return false
+        }
+        return true
+    }
 }
 
 enum ProviderValidationCommitPolicy {
     static func canCommit(_ rawValue: String, currentMode: ProviderEndpointMode) -> Bool {
         (try? ProviderEndpoint.parse(rawValue, mode: currentMode)) != nil
+    }
+}
+
+struct TargetedTextMutation: Equatable, Sendable {
+    let value: String
+    let cursorLocation: Int
+
+    static func replacingSelection(
+        in value: String,
+        selectedRange: NSRange,
+        with replacement: String
+    ) -> TargetedTextMutation? {
+        let source = value as NSString
+        guard selectedRange.location != NSNotFound,
+              selectedRange.location >= 0,
+              selectedRange.length >= 0,
+              NSMaxRange(selectedRange) <= source.length else {
+            return nil
+        }
+        let result = NSMutableString(string: value)
+        result.replaceCharacters(in: selectedRange, with: replacement)
+        return TargetedTextMutation(
+            value: result as String,
+            cursorLocation: selectedRange.location + (replacement as NSString).length
+        )
+    }
+}
+
+enum ClipboardRetentionAction: Equatable, Sendable {
+    case leaveUnchanged
+    case leaveTranscript(recordInHistory: Bool)
+    case publishToHistoryAndRestore
+
+    static func resolve(
+        preserveClipboard: Bool,
+        keepDictationInHistory: Bool
+    ) -> ClipboardRetentionAction {
+        switch (preserveClipboard, keepDictationInHistory) {
+        case (true, false):
+            return .leaveUnchanged
+        case (true, true):
+            return .publishToHistoryAndRestore
+        case (false, false):
+            return .leaveTranscript(recordInHistory: false)
+        case (false, true):
+            return .leaveTranscript(recordInHistory: true)
+        }
     }
 }
 
@@ -234,9 +313,16 @@ struct DeliveryFocusedElement: Equatable, Sendable {
         let height: Double
     }
 
+    struct SelectionState: Equatable, Sendable {
+        let location: Int
+        let length: Int
+        let valueDigest: String
+    }
+
     let role: String
     let identifier: String?
     let frame: Frame?
+    let selectionState: SelectionState
 }
 
 struct DeliveryTarget: Equatable, Sendable {

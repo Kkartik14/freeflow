@@ -61,6 +61,62 @@ enum AppBuild {
     }
 }
 
+private struct PreservedPasteboardEntry {
+    let type: NSPasteboard.PasteboardType
+    let value: Value
+
+    enum Value {
+        case string(String)
+        case propertyList(Any)
+        case data(Data)
+    }
+}
+
+private struct PreservedPasteboardItem {
+    let entries: [PreservedPasteboardEntry]
+
+    init(item: NSPasteboardItem) {
+        entries = item.types.compactMap { type in
+            if let string = item.string(forType: type) {
+                return PreservedPasteboardEntry(type: type, value: .string(string))
+            }
+            if let propertyList = item.propertyList(forType: type) {
+                return PreservedPasteboardEntry(type: type, value: .propertyList(propertyList))
+            }
+            if let data = item.data(forType: type) {
+                return PreservedPasteboardEntry(type: type, value: .data(data))
+            }
+            return nil
+        }
+    }
+
+    func makePasteboardItem() -> NSPasteboardItem {
+        let item = NSPasteboardItem()
+        for entry in entries {
+            switch entry.value {
+            case .string(let string): item.setString(string, forType: entry.type)
+            case .propertyList(let propertyList): item.setPropertyList(propertyList, forType: entry.type)
+            case .data(let data): item.setData(data, forType: entry.type)
+            }
+        }
+        return item
+    }
+}
+
+private struct PreservedPasteboardSnapshot {
+    let items: [PreservedPasteboardItem]
+
+    init(pasteboard: NSPasteboard) {
+        items = (pasteboard.pasteboardItems ?? []).map(PreservedPasteboardItem.init)
+    }
+
+    func restore(to pasteboard: NSPasteboard) {
+        pasteboard.clearContents()
+        guard !items.isEmpty else { return }
+        _ = pasteboard.writeObjects(items.map { $0.makePasteboardItem() })
+    }
+}
+
 private struct TranscriptCommandParsingResult {
     let transcript: String
     let shouldPressEnterAfterPaste: Bool
@@ -3409,7 +3465,10 @@ final class AppState: ObservableObject, @unchecked Sendable {
                 textToInsert,
                 matching: expectedTarget
             ) else {
-                self.writeTranscriptToPasteboard(transcript)
+                self.writeTranscriptToPasteboard(
+                    transcript,
+                    recordInHistory: self.keepDictationInClipboardHistory
+                )
                 self.contextService.releaseDeliveryTarget(expectedTarget)
                 self.deliveryGenerationGate.invalidate(generation)
                 self.statusText = "Copied — paste manually"
@@ -3421,8 +3480,22 @@ final class AppState: ObservableObject, @unchecked Sendable {
                 return
             }
 
-            if !self.preserveClipboard || self.keepDictationInClipboardHistory {
-                self.writeTranscriptToPasteboard(transcript)
+            switch ClipboardRetentionAction.resolve(
+                preserveClipboard: self.preserveClipboard,
+                keepDictationInHistory: self.keepDictationInClipboardHistory
+            ) {
+            case .leaveUnchanged:
+                break
+            case .leaveTranscript(let recordInHistory):
+                self.writeTranscriptToPasteboard(
+                    transcript,
+                    recordInHistory: recordInHistory
+                )
+            case .publishToHistoryAndRestore:
+                let pasteboard = NSPasteboard.general
+                let snapshot = PreservedPasteboardSnapshot(pasteboard: pasteboard)
+                self.writeTranscriptToPasteboard(transcript, recordInHistory: true)
+                snapshot.restore(to: pasteboard)
             }
             if shouldPressEnter {
                 self.performConfirmAfterInsertion(
@@ -3471,14 +3544,17 @@ final class AppState: ObservableObject, @unchecked Sendable {
 
     /// Copies the final transcript to the system pasteboard when manual delivery
     /// is required or the user explicitly chose to retain it there.
-    private func writeTranscriptToPasteboard(_ transcript: String) {
+    private func writeTranscriptToPasteboard(
+        _ transcript: String,
+        recordInHistory: Bool
+    ) {
         let pasteboard = NSPasteboard.general
 
         // Append a space when ending with sentence-ending punctuation so the
         // next dictation does not jam against the prior period.
         let textToWrite = transcriptForInsertion(transcript)
 
-        if keepDictationInClipboardHistory {
+        if recordInHistory {
             // Plain write so clipboard managers record the dictation in history.
             pasteboard.clearContents()
             pasteboard.setString(textToWrite, forType: .string)
