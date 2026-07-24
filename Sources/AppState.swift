@@ -121,7 +121,8 @@ private struct PendingClipboardHistoryRestore: @unchecked Sendable {
     let id: UUID
     let snapshot: PreservedPasteboardSnapshot
     let expectedChangeCount: Int
-    let writtenTranscript: String
+    let ownershipType: NSPasteboard.PasteboardType
+    let ownershipToken: String
 }
 
 private struct TranscriptCommandParsingResult {
@@ -3495,6 +3496,9 @@ final class AppState: ObservableObject, @unchecked Sendable {
                 self.statusText = "Inserted — verify cursor position"
                 self.debugStatusMessage = "Text inserted, but AX cursor restoration failed"
             }
+            let postInsertionTarget = self.contextService.revalidatedDeliveryTarget(
+                matching: expectedTarget
+            )
 
             switch ClipboardRetentionAction.resolve(
                 preserveClipboard: self.preserveClipboard,
@@ -3510,19 +3514,27 @@ final class AppState: ObservableObject, @unchecked Sendable {
             case .publishToHistoryAndRestore:
                 let pasteboard = NSPasteboard.general
                 let snapshot = PreservedPasteboardSnapshot(pasteboard: pasteboard)
-                let writtenTranscript = self.writeTranscriptToPasteboard(
+                let restoreID = UUID()
+                let ownershipType = NSPasteboard.PasteboardType(
+                    "com.zachlatta.freeflow.clipboard-restore.\(restoreID.uuidString)"
+                )
+                let ownershipToken = UUID().uuidString
+                _ = self.writeTranscriptToPasteboard(
                     transcript,
-                    recordInHistory: true
+                    recordInHistory: true,
+                    ownershipMarker: (ownershipType, ownershipToken)
                 )
                 self.scheduleClipboardHistoryRestore(
+                    id: restoreID,
                     snapshot: snapshot,
                     expectedChangeCount: pasteboard.changeCount,
-                    writtenTranscript: writtenTranscript
+                    ownershipType: ownershipType,
+                    ownershipToken: ownershipToken
                 )
             }
             if shouldPressEnter {
                 self.performConfirmAfterInsertion(
-                    expectedTarget: expectedTarget,
+                    expectedTarget: postInsertionTarget,
                     generation: generation
                 ) {
                     self.contextService.releaseDeliveryTarget(expectedTarget)
@@ -3570,7 +3582,8 @@ final class AppState: ObservableObject, @unchecked Sendable {
     /// is required or the user explicitly chose to retain it there.
     private func writeTranscriptToPasteboard(
         _ transcript: String,
-        recordInHistory: Bool
+        recordInHistory: Bool,
+        ownershipMarker: (NSPasteboard.PasteboardType, String)? = nil
     ) -> String {
         let pasteboard = NSPasteboard.general
 
@@ -3580,7 +3593,12 @@ final class AppState: ObservableObject, @unchecked Sendable {
 
         if recordInHistory {
             // Plain write so clipboard managers record the dictation in history.
-            pasteboard.clearContents()
+            if let ownershipMarker {
+                pasteboard.declareTypes([.string, ownershipMarker.0], owner: nil)
+                pasteboard.setString(ownershipMarker.1, forType: ownershipMarker.0)
+            } else {
+                pasteboard.clearContents()
+            }
             pasteboard.setString(textToWrite, forType: .string)
         } else {
             // Declare standard transient types alongside .string so well-behaved
@@ -3615,15 +3633,18 @@ final class AppState: ObservableObject, @unchecked Sendable {
     }
 
     private func scheduleClipboardHistoryRestore(
+        id: UUID,
         snapshot: PreservedPasteboardSnapshot,
         expectedChangeCount: Int,
-        writtenTranscript: String
+        ownershipType: NSPasteboard.PasteboardType,
+        ownershipToken: String
     ) {
         let pending = PendingClipboardHistoryRestore(
-            id: UUID(),
+            id: id,
             snapshot: snapshot,
             expectedChangeCount: expectedChangeCount,
-            writtenTranscript: writtenTranscript
+            ownershipType: ownershipType,
+            ownershipToken: ownershipToken
         )
         pendingClipboardHistoryRestore = pending
         DispatchQueue.main.asyncAfter(deadline: .now() + clipboardHistoryPublicationDuration) { [weak self] in
@@ -3645,8 +3666,8 @@ final class AppState: ObservableObject, @unchecked Sendable {
         guard ClipboardRestorePolicy.shouldRestore(
             expectedChangeCount: pending.expectedChangeCount,
             currentChangeCount: pasteboard.changeCount,
-            writtenTranscript: pending.writtenTranscript,
-            currentString: pasteboard.string(forType: .string)
+            expectedOwnershipToken: pending.ownershipToken,
+            currentOwnershipToken: pasteboard.string(forType: pending.ownershipType)
         ) else { return }
         pending.snapshot.restore(to: pasteboard)
     }

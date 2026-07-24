@@ -514,6 +514,16 @@ final class TargetedTextMutationTests: XCTestCase {
             selectedRange: NSRange(location: NSNotFound, length: 0),
             with: "x"
         ))
+        XCTAssertNil(TargetedTextMutation.replacingSelection(
+            in: "hello",
+            selectedRange: NSRange(location: Int.max, length: 1),
+            with: "x"
+        ))
+        XCTAssertNil(TargetedTextMutation.replacingSelection(
+            in: "hello",
+            selectedRange: NSRange(location: 1, length: Int.max),
+            with: "x"
+        ))
     }
 }
 
@@ -553,20 +563,26 @@ final class ClipboardRetentionActionTests: XCTestCase {
         XCTAssertTrue(ClipboardRestorePolicy.shouldRestore(
             expectedChangeCount: 10,
             currentChangeCount: 10,
-            writtenTranscript: "dictation",
-            currentString: "dictation"
-        ))
-        XCTAssertTrue(ClipboardRestorePolicy.shouldRestore(
-            expectedChangeCount: 10,
-            currentChangeCount: 11,
-            writtenTranscript: "dictation",
-            currentString: "dictation"
+            expectedOwnershipToken: "owned",
+            currentOwnershipToken: "owned"
         ))
         XCTAssertFalse(ClipboardRestorePolicy.shouldRestore(
             expectedChangeCount: 10,
             currentChangeCount: 11,
-            writtenTranscript: "dictation",
-            currentString: "user copied this"
+            expectedOwnershipToken: "owned",
+            currentOwnershipToken: "owned"
+        ))
+        XCTAssertFalse(ClipboardRestorePolicy.shouldRestore(
+            expectedChangeCount: 10,
+            currentChangeCount: 10,
+            expectedOwnershipToken: "owned",
+            currentOwnershipToken: nil
+        ))
+        XCTAssertFalse(ClipboardRestorePolicy.shouldRestore(
+            expectedChangeCount: 10,
+            currentChangeCount: 10,
+            expectedOwnershipToken: "owned",
+            currentOwnershipToken: "new owner"
         ))
     }
 }
@@ -654,6 +670,11 @@ final class DeliveryPolicyTests: XCTestCase {
         XCTAssertEqual(
             DeliveryPolicy.decision(expected: target, current: changedTarget),
             .copyOnly
+        )
+        XCTAssertEqual(
+            DeliveryPolicy.decision(expected: changedTarget, current: changedTarget),
+            .deliver,
+            "Post-insertion confirm must validate against the post-insertion target"
         )
     }
 

@@ -271,14 +271,19 @@ struct TargetedTextMutation: Equatable, Sendable {
         guard selectedRange.location != NSNotFound,
               selectedRange.location >= 0,
               selectedRange.length >= 0,
-              NSMaxRange(selectedRange) <= source.length else {
+              selectedRange.location <= source.length,
+              selectedRange.length <= source.length - selectedRange.location else {
             return nil
         }
         let result = NSMutableString(string: value)
         result.replaceCharacters(in: selectedRange, with: replacement)
+        let (cursorLocation, overflowed) = selectedRange.location.addingReportingOverflow(
+            (replacement as NSString).length
+        )
+        guard !overflowed else { return nil }
         return TargetedTextMutation(
             value: result as String,
-            cursorLocation: selectedRange.location + (replacement as NSString).length
+            cursorLocation: cursorLocation
         )
     }
 }
@@ -309,10 +314,11 @@ enum ClipboardRestorePolicy {
     static func shouldRestore(
         expectedChangeCount: Int,
         currentChangeCount: Int,
-        writtenTranscript: String,
-        currentString: String?
+        expectedOwnershipToken: String,
+        currentOwnershipToken: String?
     ) -> Bool {
-        currentChangeCount == expectedChangeCount || currentString == writtenTranscript
+        currentChangeCount == expectedChangeCount
+            && currentOwnershipToken == expectedOwnershipToken
     }
 }
 

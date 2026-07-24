@@ -710,8 +710,8 @@ Selected text: \(selectedText ?? "None")
               ),
               range.location >= 0,
               range.length >= 0,
-              NSMaxRange(NSRange(location: range.location, length: range.length))
-                <= (value as NSString).length else {
+              range.location <= (value as NSString).length,
+              range.length <= (value as NSString).length - range.location else {
             return nil
         }
         let selectedText: String?
