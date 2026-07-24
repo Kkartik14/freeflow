@@ -91,6 +91,17 @@ class TranscriptionService {
         guard !Task.isCancelled else {
             throw CancellationError()
         }
+        let audioData = try Data(contentsOf: fileURL)
+        return try await transcribe(
+            audioData: audioData,
+            fileName: fileURL.lastPathComponent
+        )
+    }
+
+    func transcribe(audioData: Data, fileName: String) async throws -> String {
+        guard !Task.isCancelled else {
+            throw CancellationError()
+        }
 
         let timeoutSeconds = transcriptionTimeoutSeconds
         let raceState = TranscriptionTimeoutRaceState()
@@ -104,7 +115,10 @@ class TranscriptionService {
                         guard let self else {
                             throw TranscriptionError.transcriptionFailed("Transcription service deallocated")
                         }
-                        let result = try await self.transcribeAudio(fileURL: fileURL)
+                        let result = try await self.transcribeAudio(
+                            audioData: audioData,
+                            fileName: fileName
+                        )
                         raceState.finish(.success(result))
                     } catch {
                         raceState.finish(.failure(Self.transcriptionTimeoutErrorIfNeeded(
@@ -132,11 +146,11 @@ class TranscriptionService {
     }
 
     // Send audio file for transcription and return text
-    private func transcribeAudio(fileURL: URL) async throws -> String {
-        return try await transcribeAudioWithURLSession(fileURL: fileURL)
+    private func transcribeAudio(audioData: Data, fileName: String) async throws -> String {
+        return try await transcribeAudioWithURLSession(audioData: audioData, fileName: fileName)
     }
 
-    private func transcribeAudioWithURLSession(fileURL: URL) async throws -> String {
+    private func transcribeAudioWithURLSession(audioData: Data, fileName: String) async throws -> String {
         let url = endpoint.restURL(appending: ["audio", "transcriptions"])
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -145,10 +159,9 @@ class TranscriptionService {
         let boundary = UUID().uuidString
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
 
-        let audioData = try Data(contentsOf: fileURL)
         let body = makeMultipartBody(
             audioData: audioData,
-            fileName: fileURL.lastPathComponent,
+            fileName: fileName,
             model: transcriptionModel,
             responseFormat: transcriptionResponseFormat,
             language: language,
@@ -157,15 +170,20 @@ class TranscriptionService {
 
         do {
             let (data, response) = try await LLMAPITransport.upload(for: request, from: body)
-            return try validateTranscriptionResponse(data: data, response: response, fileURL: fileURL)
+            return try validateTranscriptionResponse(
+                data: data,
+                response: response,
+                fileName: fileName,
+                fileSizeBytes: Int64(audioData.count)
+            )
         } catch {
             let nsError = error as NSError
             os_log(
                 .error,
                 log: transcriptionLog,
                 "URLSession upload failed for %{public}@ (bytes=%{public}lld): domain=%{public}@ code=%ld desc=%{public}@",
-                fileURL.lastPathComponent,
-                fileSizeBytes(for: fileURL),
+                fileName,
+                Int64(audioData.count),
                 nsError.domain,
                 nsError.code,
                 error.localizedDescription
@@ -174,7 +192,12 @@ class TranscriptionService {
         }
     }
 
-    private func validateTranscriptionResponse(data: Data, response: URLResponse, fileURL: URL) throws -> String {
+    private func validateTranscriptionResponse(
+        data: Data,
+        response: URLResponse,
+        fileName: String,
+        fileSizeBytes: Int64
+    ) throws -> String {
         guard let httpResponse = response as? HTTPURLResponse else {
             throw TranscriptionError.submissionFailed("No response from server")
         }
@@ -186,8 +209,8 @@ class TranscriptionService {
                 log: transcriptionLog,
                 "URLSession upload returned HTTP %ld for %{public}@ (bytes=%{public}lld) body=%{public}@",
                 httpResponse.statusCode,
-                fileURL.lastPathComponent,
-                fileSizeBytes(for: fileURL),
+                fileName,
+                fileSizeBytes,
                 responseBody
             )
             throw TranscriptionError.submissionFailed(Self.friendlyHTTPMessage(
@@ -209,11 +232,6 @@ class TranscriptionService {
             return "audio/mp4"
         }
         return "audio/mp4"
-    }
-
-    private func fileSizeBytes(for fileURL: URL) -> Int64 {
-        let attributes = try? FileManager.default.attributesOfItem(atPath: fileURL.path)
-        return (attributes?[.size] as? NSNumber)?.int64Value ?? -1
     }
 
     private func makeMultipartBody(

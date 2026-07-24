@@ -1154,7 +1154,6 @@ final class AppState: ObservableObject, @unchecked Sendable {
 
     struct SavedAudioFile {
         let fileName: String
-        let fileURL: URL
     }
 
     static func audioStorageDirectory() -> URL {
@@ -1212,8 +1211,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
             to: audioStorageDirectory()
         )
         return SavedAudioFile(
-            fileName: retainedAudio.fileName,
-            fileURL: retainedAudio.fileURL
+            fileName: retainedAudio.fileName
         )
     }
 
@@ -1274,19 +1272,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
 
         retryingItemIDs.insert(item.id)
 
-        guard let audioURL = try? RetainedAudioStore.fileURL(
-            for: audioFileName,
-            in: Self.audioStorageDirectory()
-        ) else {
-            retryingItemIDs.remove(item.id)
-            errorMessage = "The saved audio reference is invalid."
-            return
-        }
-        guard FileManager.default.fileExists(atPath: audioURL.path) else {
-            retryingItemIDs.remove(item.id)
-            errorMessage = "Audio file not found for retry."
-            return
-        }
+        let retainedAudioDirectory = Self.audioStorageDirectory()
 
         let restoredContext = AppContext(
             appName: nil,
@@ -1314,8 +1300,15 @@ final class AppState: ObservableObject, @unchecked Sendable {
 
         Task {
             do {
+                let audioData = try RetainedAudioStore.read(
+                    fileName: audioFileName,
+                    from: retainedAudioDirectory
+                )
                 let transcriptionService = try makeTranscriptionService()
-                let rawTranscript = try await transcriptionService.transcribe(fileURL: audioURL)
+                let rawTranscript = try await transcriptionService.transcribe(
+                    audioData: audioData,
+                    fileName: audioFileName
+                )
                 let parsedTranscript = Self.parseTranscriptCommands(
                     from: rawTranscript,
                     pressEnterCommandEnabled: self.isPressEnterVoiceCommandEnabled
@@ -2904,7 +2897,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
                     error.localizedDescription
                 )
             }
-            let transcriptionFileURL = savedAudioFile?.fileURL ?? fileURL
+            let transcriptionFileURL = fileURL
             self.transcribingAudioFileName = savedAudioFile?.fileName
             self.statusText = "Transcribing..."
             self.debugStatusMessage = "Transcribing audio"

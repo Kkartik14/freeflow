@@ -1337,12 +1337,10 @@ final class RetainedAudioStoreTests: XCTestCase {
         XCTAssertFalse(RetainedAudioStore.isOwnedFileName(identifier.uuidString.lowercased() + ".wav"))
         XCTAssertFalse(RetainedAudioStore.isOwnedFileName("../\(owned)"))
         XCTAssertFalse(RetainedAudioStore.isOwnedFileName(identifier.uuidString + ".txt"))
-        XCTAssertThrowsError(
-            try RetainedAudioStore.fileURL(
-                for: "../\(owned)",
-                in: URL(fileURLWithPath: "/tmp/audio", isDirectory: true)
-            )
-        )
+        XCTAssertThrowsError(try RetainedAudioStore.read(
+            fileName: "../\(owned)",
+            from: URL(fileURLWithPath: "/tmp/audio", isDirectory: true)
+        ))
     }
 
     func testCopyUsesRestrictivePermissionsAndVerifiedRemoval() throws {
@@ -1431,6 +1429,7 @@ final class RetainedAudioStoreTests: XCTestCase {
         let restore = UUID().uuidString + ".wav"
         let expired = UUID().uuidString + ".wav"
         let recent = UUID().uuidString + ".wav"
+        let legacyWithoutMarker = UUID().uuidString + ".wav"
         let symlinkName = UUID().uuidString + ".wav"
         let now = Date(timeIntervalSince1970: 2_000_000_000)
 
@@ -1441,14 +1440,19 @@ final class RetainedAudioStoreTests: XCTestCase {
         try writeFixture(named: restore, in: quarantine)
         try writeFixture(named: expired, in: quarantine)
         try writeFixture(named: recent, in: quarantine)
+        try writeFixture(named: legacyWithoutMarker, in: quarantine)
         try FileManager.default.setAttributes(
-            [.modificationDate: now.addingTimeInterval(-8 * 24 * 60 * 60)],
-            ofItemAtPath: quarantine.appendingPathComponent(expired).path
+            [.modificationDate: now.addingTimeInterval(-30 * 24 * 60 * 60)],
+            ofItemAtPath: quarantine.appendingPathComponent(legacyWithoutMarker).path
         )
-        try FileManager.default.setAttributes(
-            [.modificationDate: now.addingTimeInterval(-60)],
-            ofItemAtPath: quarantine.appendingPathComponent(recent).path
-        )
+        try Data(String(now.addingTimeInterval(-8 * 24 * 60 * 60).timeIntervalSince1970).utf8)
+            .write(to: quarantine.appendingPathComponent(
+                RetainedAudioStore.quarantineMarkerFileName(for: expired)
+            ))
+        try Data(String(now.addingTimeInterval(-60).timeIntervalSince1970).utf8)
+            .write(to: quarantine.appendingPathComponent(
+                RetainedAudioStore.quarantineMarkerFileName(for: recent)
+            ))
         try FileManager.default.createSymbolicLink(
             at: root.appendingPathComponent(symlinkName),
             withDestinationURL: root.appendingPathComponent("foreign.txt")
@@ -1471,11 +1475,23 @@ final class RetainedAudioStoreTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent(symlinkName).path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: quarantine.appendingPathComponent(orphan).path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: quarantine.appendingPathComponent(recent).path))
+        XCTAssertTrue(FileManager.default.fileExists(
+            atPath: quarantine.appendingPathComponent(legacyWithoutMarker).path
+        ))
+        XCTAssertTrue(FileManager.default.fileExists(
+            atPath: quarantine.appendingPathComponent(
+                RetainedAudioStore.quarantineMarkerFileName(for: legacyWithoutMarker)
+            ).path
+        ))
         XCTAssertFalse(FileManager.default.fileExists(atPath: quarantine.appendingPathComponent(expired).path))
         let referencedAttributes = try FileManager.default.attributesOfItem(
             atPath: root.appendingPathComponent(referenced).path
         )
         XCTAssertEqual((referencedAttributes[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+        let recentAttributes = try FileManager.default.attributesOfItem(
+            atPath: quarantine.appendingPathComponent(recent).path
+        )
+        XCTAssertEqual((recentAttributes[.posixPermissions] as? NSNumber)?.intValue, 0o600)
     }
 
     func testNewlyQuarantinedAudioIsNeverDeletedInTheSameRun() throws {
@@ -1483,22 +1499,31 @@ final class RetainedAudioStoreTests: XCTestCase {
         try RetainedAudioStore.prepareDirectory(root)
         defer { try? FileManager.default.removeItem(at: root) }
         let orphan = UUID().uuidString + ".wav"
+        let now = Date(timeIntervalSince1970: 2_000_000_000)
+        let quarantine = root.appendingPathComponent(
+            RetainedAudioStore.quarantineDirectoryName,
+            isDirectory: true
+        )
+        try RetainedAudioStore.prepareDirectory(quarantine)
+        let marker = quarantine.appendingPathComponent(
+            RetainedAudioStore.quarantineMarkerFileName(for: orphan)
+        )
+        try Data("0".utf8).write(to: marker)
         try writeFixture(named: orphan, in: root)
 
         let report = try RetainedAudioStore.reconcile(
             directory: root,
             referencedFileNames: [],
-            now: Date(),
+            now: now,
             quarantineRetentionInterval: 0
         )
 
         XCTAssertEqual(report.quarantinedFileNames, [orphan])
         XCTAssertTrue(report.deletedFileNames.isEmpty)
         XCTAssertTrue(FileManager.default.fileExists(
-            atPath: root
-                .appendingPathComponent(RetainedAudioStore.quarantineDirectoryName)
-                .appendingPathComponent(orphan).path
+            atPath: quarantine.appendingPathComponent(orphan).path
         ))
+        XCTAssertEqual(try String(contentsOf: marker, encoding: .utf8), String(now.timeIntervalSince1970))
     }
 
     func testSymlinkedQuarantineDirectoryIsRejectedWithoutTouchingTarget() throws {
@@ -1524,6 +1549,37 @@ final class RetainedAudioStoreTests: XCTestCase {
             quarantineRetentionInterval: 0
         ))
         XCTAssertTrue(FileManager.default.fileExists(atPath: outside.appendingPathComponent(outsideAudio).path))
+    }
+
+    func testReadAndRemovalRejectUUIDNamedSymlinksAndDirectories() throws {
+        let root = temporaryDirectory(prefix: "retained-audio-leaf-types")
+        let outside = temporaryDirectory(prefix: "retained-audio-leaf-target")
+        try RetainedAudioStore.prepareDirectory(root)
+        try RetainedAudioStore.prepareDirectory(outside)
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: outside)
+        }
+
+        let symlinkName = UUID().uuidString + ".wav"
+        let directoryName = UUID().uuidString + ".wav"
+        let target = outside.appendingPathComponent("private.txt")
+        try Data("private".utf8).write(to: target)
+        try FileManager.default.createSymbolicLink(
+            at: root.appendingPathComponent(symlinkName),
+            withDestinationURL: target
+        )
+        let namedDirectory = root.appendingPathComponent(directoryName, isDirectory: true)
+        try FileManager.default.createDirectory(at: namedDirectory, withIntermediateDirectories: true)
+        let nested = namedDirectory.appendingPathComponent("keep.txt")
+        try Data("keep".utf8).write(to: nested)
+
+        XCTAssertThrowsError(try RetainedAudioStore.read(fileName: symlinkName, from: root))
+        XCTAssertThrowsError(try RetainedAudioStore.remove(fileName: symlinkName, from: root))
+        XCTAssertThrowsError(try RetainedAudioStore.read(fileName: directoryName, from: root))
+        XCTAssertThrowsError(try RetainedAudioStore.remove(fileName: directoryName, from: root))
+        XCTAssertEqual(try Data(contentsOf: target), Data("private".utf8))
+        XCTAssertEqual(try Data(contentsOf: nested), Data("keep".utf8))
     }
 
     private func temporaryDirectory(prefix: String) -> URL {

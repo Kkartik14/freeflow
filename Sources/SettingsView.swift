@@ -2253,11 +2253,11 @@ struct RunLogEntryView: View {
                 VStack(alignment: .leading, spacing: 16) {
                     // Audio player
                     if let audioFileName = item.audioFileName,
-                       let audioURL = try? RetainedAudioStore.fileURL(
-                        for: audioFileName,
-                        in: AppState.audioStorageDirectory()
-                       ) {
-                        AudioPlayerView(audioURL: audioURL)
+                       RetainedAudioStore.isOwnedFileName(audioFileName) {
+                        AudioPlayerView(
+                            audioFileName: audioFileName,
+                            audioDirectory: AppState.audioStorageDirectory()
+                        )
                     } else {
                         HStack(spacing: 6) {
                             Image(systemName: "waveform.slash")
@@ -2562,7 +2562,8 @@ class AudioPlayerDelegate: NSObject, AVAudioPlayerDelegate {
 }
 
 struct AudioPlayerView: View {
-    let audioURL: URL
+    let audioFileName: String
+    let audioDirectory: URL
     @State private var player: AVAudioPlayer?
     @State private var delegate = AudioPlayerDelegate()
     @State private var isPlaying = false
@@ -2614,8 +2615,11 @@ struct AudioPlayerView: View {
     }
 
     private func loadDuration() {
-        guard FileManager.default.fileExists(atPath: audioURL.path) else { return }
-        if let p = try? AVAudioPlayer(contentsOf: audioURL) {
+        guard let audioData = try? RetainedAudioStore.read(
+            fileName: audioFileName,
+            from: audioDirectory
+        ) else { return }
+        if let p = try? AVAudioPlayer(data: audioData) {
             duration = p.duration
         }
     }
@@ -2624,9 +2628,12 @@ struct AudioPlayerView: View {
         if isPlaying {
             stopPlayback()
         } else {
-            guard FileManager.default.fileExists(atPath: audioURL.path) else { return }
             do {
-                let p = try AVAudioPlayer(contentsOf: audioURL)
+                let audioData = try RetainedAudioStore.read(
+                    fileName: audioFileName,
+                    from: audioDirectory
+                )
+                let p = try AVAudioPlayer(data: audioData)
                 delegate.onFinish = {
                     self.stopPlayback()
                 }
