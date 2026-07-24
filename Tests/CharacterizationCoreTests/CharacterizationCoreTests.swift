@@ -548,6 +548,27 @@ final class ClipboardRetentionActionTests: XCTestCase {
             .leaveTranscript(recordInHistory: true)
         )
     }
+
+    func testRestoreNeverOverwritesANewerClipboardValue() {
+        XCTAssertTrue(ClipboardRestorePolicy.shouldRestore(
+            expectedChangeCount: 10,
+            currentChangeCount: 10,
+            writtenTranscript: "dictation",
+            currentString: "dictation"
+        ))
+        XCTAssertTrue(ClipboardRestorePolicy.shouldRestore(
+            expectedChangeCount: 10,
+            currentChangeCount: 11,
+            writtenTranscript: "dictation",
+            currentString: "dictation"
+        ))
+        XCTAssertFalse(ClipboardRestorePolicy.shouldRestore(
+            expectedChangeCount: 10,
+            currentChangeCount: 11,
+            writtenTranscript: "dictation",
+            currentString: "user copied this"
+        ))
+    }
 }
 
 final class DeliveryPolicyTests: XCTestCase {
@@ -558,6 +579,7 @@ final class DeliveryPolicyTests: XCTestCase {
         windowTitle: "Document",
         focusedElement: .init(
             role: "AXTextArea",
+            subrole: nil,
             identifier: "editor",
             frame: .init(x: 10, y: 20, width: 300, height: 200),
             selectionState: .init(location: 5, length: 0, valueDigest: "digest")
@@ -616,6 +638,7 @@ final class DeliveryPolicyTests: XCTestCase {
     func testSelectionOrEditorContentChangeBlocksDelivery() {
         let changedElement = DeliveryFocusedElement(
             role: target.focusedElement.role,
+            subrole: target.focusedElement.subrole,
             identifier: target.focusedElement.identifier,
             frame: target.focusedElement.frame,
             selectionState: .init(location: 8, length: 3, valueDigest: "changed")

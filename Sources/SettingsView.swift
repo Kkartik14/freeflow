@@ -1306,9 +1306,9 @@ struct GeneralSettingsView: View {
 
     private var clipboardSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Toggle("Preserve clipboard after paste", isOn: $appState.preserveClipboard)
+            Toggle("Preserve clipboard after delivery", isOn: $appState.preserveClipboard)
 
-            Text("\(AppName.displayName) will temporarily place the transcript on your clipboard to paste it, then restore whatever was there before. If you copy something else before the restore happens, \(AppName.displayName) leaves it alone.")
+            Text("Safe targeted insertion leaves your clipboard unchanged. When clipboard history is also enabled, \(AppName.displayName) publishes the transcript briefly, then restores your prior clipboard; a newer copy is never overwritten.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
@@ -1324,7 +1324,7 @@ struct GeneralSettingsView: View {
             Divider()
                 .padding(.vertical, 2)
 
-            Toggle("Say \"press enter\" to submit after paste", isOn: $appState.isPressEnterVoiceCommandEnabled)
+            Toggle("Say \"press enter\" to submit after insertion", isOn: $appState.isPressEnterVoiceCommandEnabled)
 
             Text("When the transcription ends with \"press enter\", \(AppName.displayName) removes those words before cleanup, pastes the remaining transcript, then presses Return.")
                 .font(.caption)

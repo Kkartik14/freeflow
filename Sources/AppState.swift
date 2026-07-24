@@ -117,6 +117,13 @@ private struct PreservedPasteboardSnapshot {
     }
 }
 
+private struct PendingClipboardHistoryRestore: @unchecked Sendable {
+    let id: UUID
+    let snapshot: PreservedPasteboardSnapshot
+    let expectedChangeCount: Int
+    let writtenTranscript: String
+}
+
 private struct TranscriptCommandParsingResult {
     let transcript: String
     let shouldPressEnterAfterPaste: Bool
@@ -226,6 +233,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
     private let dictationAudioInterruptionEnabledStorageKey = "dictation_audio_interruption_enabled"
     private let pasteAfterShortcutReleaseDelay: TimeInterval = 0.03
     private let pressEnterAfterPasteDelay: TimeInterval = 0.08
+    private let clipboardHistoryPublicationDuration: TimeInterval = 0.65
     let maxPipelineHistoryCount = 20
     static let defaultContextScreenshotMaxDimension = Int(AppContextService.defaultScreenshotMaxDimension)
     static let contextScreenshotDimensionOptions = [1024, 768, 640, 512]
@@ -615,6 +623,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
     private var activeDeliveryTarget: DeliveryTarget?
     private var activeSelectionSnapshot: AppSelectionSnapshot?
     private var deliveryGenerationGate = DeliveryGenerationGate()
+    private var pendingClipboardHistoryRestore: PendingClipboardHistoryRestore?
     private var pendingSelectionSnapshot: AppSelectionSnapshot?
     private var pendingManualCommandInvocation = false
     private var pendingShortcutStartTask: Task<Void, Never>?
@@ -2157,6 +2166,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
         releaseActiveDeliveryTarget()
         activeDeliveryTarget = selectionSnapshot.deliveryTarget
         activeSelectionSnapshot = selectionSnapshot
+        finishPendingClipboardHistoryRestore()
         deliveryGenerationGate.invalidateAll()
         overlayManager.setRecordingTriggerMode(triggerMode, animated: false)
         return true
@@ -3453,6 +3463,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
         expectedTarget: DeliveryTarget?,
         shouldPressEnter: Bool
     ) {
+        finishPendingClipboardHistoryRestore()
         let generation = deliveryGenerationGate.begin()
         performAfterShortcutReleased { [weak self] in
             guard let self else { return }
@@ -3461,11 +3472,12 @@ final class AppState: ObservableObject, @unchecked Sendable {
                 return
             }
             let textToInsert = self.transcriptForInsertion(transcript)
-            guard self.contextService.insertTextAtSelection(
+            let insertionOutcome = self.contextService.insertTextAtSelection(
                 textToInsert,
                 matching: expectedTarget
-            ) else {
-                self.writeTranscriptToPasteboard(
+            )
+            guard insertionOutcome != .unsupported else {
+                _ = self.writeTranscriptToPasteboard(
                     transcript,
                     recordInHistory: self.keepDictationInClipboardHistory
                 )
@@ -3479,6 +3491,10 @@ final class AppState: ObservableObject, @unchecked Sendable {
                 )
                 return
             }
+            if insertionOutcome == .insertedCursorRestoreFailed {
+                self.statusText = "Inserted — verify cursor position"
+                self.debugStatusMessage = "Text inserted, but AX cursor restoration failed"
+            }
 
             switch ClipboardRetentionAction.resolve(
                 preserveClipboard: self.preserveClipboard,
@@ -3487,15 +3503,22 @@ final class AppState: ObservableObject, @unchecked Sendable {
             case .leaveUnchanged:
                 break
             case .leaveTranscript(let recordInHistory):
-                self.writeTranscriptToPasteboard(
+                _ = self.writeTranscriptToPasteboard(
                     transcript,
                     recordInHistory: recordInHistory
                 )
             case .publishToHistoryAndRestore:
                 let pasteboard = NSPasteboard.general
                 let snapshot = PreservedPasteboardSnapshot(pasteboard: pasteboard)
-                self.writeTranscriptToPasteboard(transcript, recordInHistory: true)
-                snapshot.restore(to: pasteboard)
+                let writtenTranscript = self.writeTranscriptToPasteboard(
+                    transcript,
+                    recordInHistory: true
+                )
+                self.scheduleClipboardHistoryRestore(
+                    snapshot: snapshot,
+                    expectedChangeCount: pasteboard.changeCount,
+                    writtenTranscript: writtenTranscript
+                )
             }
             if shouldPressEnter {
                 self.performConfirmAfterInsertion(
@@ -3513,6 +3536,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
     }
 
     private func deliverEnterOnly(expectedTarget: DeliveryTarget?) {
+        finishPendingClipboardHistoryRestore()
         let generation = deliveryGenerationGate.begin()
         performAfterShortcutReleased { [weak self] in
             guard let self else { return }
@@ -3547,7 +3571,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
     private func writeTranscriptToPasteboard(
         _ transcript: String,
         recordInHistory: Bool
-    ) {
+    ) -> String {
         let pasteboard = NSPasteboard.general
 
         // Append a space when ending with sentence-ending punctuation so the
@@ -3587,7 +3611,44 @@ final class AppState: ObservableObject, @unchecked Sendable {
             pasteboard.setString("", forType: autoGeneratedType)
             pasteboard.setString("", forType: legacyTransientType)
         }
+        return textToWrite
+    }
 
+    private func scheduleClipboardHistoryRestore(
+        snapshot: PreservedPasteboardSnapshot,
+        expectedChangeCount: Int,
+        writtenTranscript: String
+    ) {
+        let pending = PendingClipboardHistoryRestore(
+            id: UUID(),
+            snapshot: snapshot,
+            expectedChangeCount: expectedChangeCount,
+            writtenTranscript: writtenTranscript
+        )
+        pendingClipboardHistoryRestore = pending
+        DispatchQueue.main.asyncAfter(deadline: .now() + clipboardHistoryPublicationDuration) { [weak self] in
+            guard let self,
+                  self.pendingClipboardHistoryRestore?.id == pending.id else { return }
+            self.pendingClipboardHistoryRestore = nil
+            self.restoreClipboardIfStillOwned(pending)
+        }
+    }
+
+    private func finishPendingClipboardHistoryRestore() {
+        guard let pending = pendingClipboardHistoryRestore else { return }
+        pendingClipboardHistoryRestore = nil
+        restoreClipboardIfStillOwned(pending)
+    }
+
+    private func restoreClipboardIfStillOwned(_ pending: PendingClipboardHistoryRestore) {
+        let pasteboard = NSPasteboard.general
+        guard ClipboardRestorePolicy.shouldRestore(
+            expectedChangeCount: pending.expectedChangeCount,
+            currentChangeCount: pasteboard.changeCount,
+            writtenTranscript: pending.writtenTranscript,
+            currentString: pasteboard.string(forType: .string)
+        ) else { return }
+        pending.snapshot.restore(to: pasteboard)
     }
 
     private func transcriptForInsertion(_ transcript: String) -> String {

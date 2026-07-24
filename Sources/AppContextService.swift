@@ -120,6 +120,18 @@ Return only two sentences, no labels, no markdown, no extra commentary.
                 deliveryTarget: nil
             )
         }
+        if accessibilityString(
+            from: focusedElement,
+            attribute: kAXSubroleAttribute as CFString
+        ) == kAXSecureTextFieldSubrole as String {
+            return AppSelectionSnapshot(
+                appName: frontmostApp.localizedName,
+                bundleIdentifier: frontmostApp.bundleIdentifier,
+                windowTitle: focusedWindowTitle(from: focusedWindow) ?? frontmostApp.localizedName,
+                selectedText: nil,
+                deliveryTarget: nil
+            )
+        }
         guard let textSnapshot = focusedTextSnapshot(from: focusedElement) else {
             return AppSelectionSnapshot(
                 appName: frontmostApp.localizedName,
@@ -197,12 +209,17 @@ Return only two sentences, no labels, no markdown, no extra commentary.
         )
     }
 
-    func insertTextAtSelection(_ text: String, matching expected: DeliveryTarget?) -> Bool {
+    func insertTextAtSelection(
+        _ text: String,
+        matching expected: DeliveryTarget?
+    ) -> TargetedTextInsertionOutcome {
         guard let expected,
+              expected.focusedElement.role == kAXTextFieldRole as String,
+              expected.focusedElement.subrole != kAXSecureTextFieldSubrole as String,
               let current = revalidatedDeliveryTarget(matching: expected),
               DeliveryPolicy.decision(expected: expected, current: current) == .deliver,
               let focusedElement = retainedDeliveryElements(for: expected.focusIdentity)?.focusedElement else {
-            return false
+            return .unsupported
         }
         guard let originalSnapshot = focusedTextSnapshot(from: focusedElement),
               originalSnapshot.state == expected.focusedElement.selectionState,
@@ -214,7 +231,7 @@ Return only two sentences, no labels, no markdown, no extra commentary.
                 ),
                 with: text
               ) else {
-            return false
+            return .unsupported
         }
         var valueIsSettable = DarwinBoolean(false)
         var rangeIsSettable = DarwinBoolean(false)
@@ -233,23 +250,27 @@ Return only two sentences, no labels, no markdown, no extra commentary.
         let currentSnapshot = focusedTextSnapshot(from: focusedElement),
         currentSnapshot.value == originalSnapshot.value,
         currentSnapshot.state == originalSnapshot.state else {
-            return false
+            return .unsupported
         }
         guard AXUIElementSetAttributeValue(
             focusedElement,
             kAXValueAttribute as CFString,
             mutation.value as CFTypeRef
         ) == .success else {
-            return false
+            return .unsupported
         }
         var cursorRange = CFRange(location: mutation.cursorLocation, length: 0)
-        guard let cursorValue = AXValueCreate(.cfRange, &cursorRange) else { return true }
-        _ = AXUIElementSetAttributeValue(
+        guard let cursorValue = AXValueCreate(.cfRange, &cursorRange) else {
+            return .insertedCursorRestoreFailed
+        }
+        guard AXUIElementSetAttributeValue(
             focusedElement,
             kAXSelectedTextRangeAttribute as CFString,
             cursorValue
-        )
-        return true
+        ) == .success else {
+            return .insertedCursorRestoreFailed
+        }
+        return .inserted
     }
 
     func performConfirmAction(matching expected: DeliveryTarget?) -> Bool {
@@ -567,6 +588,10 @@ Selected text: \(selectedText ?? "None")
               ) else {
             return nil
         }
+        let subrole = accessibilityString(
+            from: focusedElement,
+            attribute: kAXSubroleAttribute as CFString
+        )
 
         let identifier = accessibilityString(
             from: focusedElement,
@@ -612,6 +637,7 @@ Selected text: \(selectedText ?? "None")
             windowTitle: windowTitle,
             focusedElement: DeliveryFocusedElement(
                 role: role,
+                subrole: subrole,
                 identifier: identifier,
                 frame: frame,
                 selectionState: selectionState

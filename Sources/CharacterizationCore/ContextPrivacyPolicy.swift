@@ -305,6 +305,23 @@ enum ClipboardRetentionAction: Equatable, Sendable {
     }
 }
 
+enum ClipboardRestorePolicy {
+    static func shouldRestore(
+        expectedChangeCount: Int,
+        currentChangeCount: Int,
+        writtenTranscript: String,
+        currentString: String?
+    ) -> Bool {
+        currentChangeCount == expectedChangeCount || currentString == writtenTranscript
+    }
+}
+
+enum TargetedTextInsertionOutcome: Equatable, Sendable {
+    case inserted
+    case insertedCursorRestoreFailed
+    case unsupported
+}
+
 struct DeliveryFocusedElement: Equatable, Sendable {
     struct Frame: Equatable, Sendable {
         let x: Double
@@ -320,6 +337,7 @@ struct DeliveryFocusedElement: Equatable, Sendable {
     }
 
     let role: String
+    let subrole: String?
     let identifier: String?
     let frame: Frame?
     let selectionState: SelectionState
