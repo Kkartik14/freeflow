@@ -46,6 +46,10 @@ Return only two sentences, no labels, no markdown, no extra commentary.
     private let maxScreenshotDataURILength = 500_000
     private let screenshotCompressionPrimary = 0.5
     private let screenshotMaxDimension: CGFloat
+    private let deliveryIdentityLock = NSLock()
+    private var deliveryElements: [UUID: AXUIElement] = [:]
+    private var deliveryIdentityOrder: [UUID] = []
+    private let maximumRetainedDeliveryIdentities = 16
     private var contextRequestTimeoutSeconds: TimeInterval {
         let override = UserDefaults.standard.double(forKey: "context_request_timeout_seconds")
         return override > 0 ? override : 20
@@ -113,34 +117,79 @@ Return only two sentences, no labels, no markdown, no extra commentary.
         )
     }
 
+    func revalidatedDeliveryTarget(matching expected: DeliveryTarget?) -> DeliveryTarget? {
+        guard let expected,
+              let frontmostApp = NSWorkspace.shared.frontmostApplication,
+              frontmostApp.processIdentifier == expected.processIdentifier else {
+            return nil
+        }
+        let expectedElement = retainedDeliveryElement(for: expected.focusIdentity)
+        let appElement = AXUIElementCreateApplication(frontmostApp.processIdentifier)
+        guard let expectedElement,
+              let currentElement = accessibilityElement(
+                from: appElement,
+                attribute: kAXFocusedUIElementAttribute as CFString
+              ),
+              CFEqual(expectedElement, currentElement) else {
+            return nil
+        }
+        return deliveryTarget(
+            for: frontmostApp,
+            appElement: appElement,
+            windowTitle: focusedWindowTitle(from: appElement),
+            focusedElement: currentElement,
+            focusIdentity: expected.focusIdentity,
+            retainIdentity: false
+        )
+    }
+
+    func releaseDeliveryTarget(_ target: DeliveryTarget?) {
+        guard let target else { return }
+        deliveryIdentityLock.lock()
+        deliveryElements.removeValue(forKey: target.focusIdentity)
+        deliveryIdentityOrder.removeAll { $0 == target.focusIdentity }
+        deliveryIdentityLock.unlock()
+    }
+
     func collectContext() async -> AppContext {
+        let selectionSnapshot = collectSelectionSnapshot()
+        defer { releaseDeliveryTarget(selectionSnapshot.deliveryTarget) }
+        return await collectContext(for: selectionSnapshot)
+    }
+
+    func collectContext(for selectionSnapshot: AppSelectionSnapshot) async -> AppContext {
         let contextSystemPrompt = resolveContextPrompt()
 
-        guard let frontmostApp = NSWorkspace.shared.frontmostApplication else {
+        guard let deliveryTarget = selectionSnapshot.deliveryTarget,
+              let currentDeliveryTarget = revalidatedDeliveryTarget(matching: deliveryTarget),
+              DeliveryPolicy.decision(
+                expected: deliveryTarget,
+                current: currentDeliveryTarget
+              ) == .deliver else {
             return AppContext(
-                appName: nil,
-                bundleIdentifier: nil,
-                windowTitle: nil,
+                appName: selectionSnapshot.appName,
+                bundleIdentifier: selectionSnapshot.bundleIdentifier,
+                windowTitle: selectionSnapshot.windowTitle,
                 selectedText: nil,
-                currentActivity: "You are dictating in an unrecognized context.",
+                currentActivity: "App context capture was skipped because the focused destination changed.",
                 contextSystemPrompt: contextSystemPrompt,
                 contextPrompt: nil,
                 screenshotDataURL: nil,
                 screenshotMimeType: nil,
-                screenshotError: "No frontmost application"
+                screenshotError: "Focus changed before context capture; screenshot and selected text were not collected."
             )
         }
 
-        let appName = frontmostApp.localizedName
-        let bundleIdentifier = frontmostApp.bundleIdentifier
-        let appElement = AXUIElementCreateApplication(frontmostApp.processIdentifier)
+        let appName = selectionSnapshot.appName
+        let bundleIdentifier = selectionSnapshot.bundleIdentifier
+        let appElement = AXUIElementCreateApplication(deliveryTarget.processIdentifier)
 
-        let windowTitle = focusedWindowTitle(from: appElement) ?? appName
-        let selectedText = selectedText(from: appElement).map {
+        let windowTitle = selectionSnapshot.windowTitle
+        let selectedText = selectionSnapshot.selectedText.map {
             ContextTextPolicy.contextSelection($0).text
         }
         let screenshot = captureActiveWindowScreenshot(
-            processIdentifier: frontmostApp.processIdentifier,
+            processIdentifier: deliveryTarget.processIdentifier,
             appElement: appElement,
             focusedWindowTitle: windowTitle
         )
@@ -391,11 +440,14 @@ Selected text: \(selectedText ?? "None")
     private func deliveryTarget(
         for app: NSRunningApplication,
         appElement: AXUIElement,
-        windowTitle: String?
+        windowTitle: String?,
+        focusedElement suppliedFocusedElement: AXUIElement? = nil,
+        focusIdentity suppliedFocusIdentity: UUID? = nil,
+        retainIdentity: Bool = true
     ) -> DeliveryTarget? {
         guard let bundleIdentifier = trimmedText(app.bundleIdentifier),
               let windowTitle = trimmedText(windowTitle),
-              let focusedElement = accessibilityElement(
+              let focusedElement = suppliedFocusedElement ?? accessibilityElement(
                 from: appElement,
                 attribute: kAXFocusedUIElementAttribute as CFString
               ),
@@ -429,7 +481,13 @@ Selected text: \(selectedText ?? "None")
         }
         guard identifier != nil || frame != nil else { return nil }
 
+        let focusIdentity = suppliedFocusIdentity ?? UUID()
+        if retainIdentity {
+            retainDeliveryElement(focusedElement, identity: focusIdentity)
+        }
+
         return DeliveryTarget(
+            focusIdentity: focusIdentity,
             processIdentifier: app.processIdentifier,
             bundleIdentifier: bundleIdentifier,
             windowTitle: windowTitle,
@@ -439,6 +497,24 @@ Selected text: \(selectedText ?? "None")
                 frame: frame
             )
         )
+    }
+
+    private func retainDeliveryElement(_ element: AXUIElement, identity: UUID) {
+        deliveryIdentityLock.lock()
+        deliveryElements[identity] = element
+        deliveryIdentityOrder.append(identity)
+        while deliveryIdentityOrder.count > maximumRetainedDeliveryIdentities {
+            let expiredIdentity = deliveryIdentityOrder.removeFirst()
+            deliveryElements.removeValue(forKey: expiredIdentity)
+        }
+        deliveryIdentityLock.unlock()
+    }
+
+    private func retainedDeliveryElement(for identity: UUID) -> AXUIElement? {
+        deliveryIdentityLock.lock()
+        let element = deliveryElements[identity]
+        deliveryIdentityLock.unlock()
+        return element
     }
 
     private func accessibilityElement(from element: AXUIElement, attribute: CFString) -> AXUIElement? {
@@ -526,7 +602,6 @@ Selected text: \(selectedText ?? "None")
         struct CandidateWindow {
             let id: CGWindowID
             let layer: Int
-            let area: Int
             let bounds: CGRect?
             let name: String?
         }
@@ -540,15 +615,11 @@ Selected text: \(selectedText ?? "None")
             guard let windowIDValue = windowInfo[windowIDKey] as? Int else { return nil }
             let layer = (windowInfo[layerKey] as? Int) ?? 0
             let bounds = boundsRect(windowInfo[boundsKey])
-            let width = bounds?.width ?? 1
-            let height = bounds?.height ?? 1
-            let area = Int(width * height)
             let name = trimmedText(windowInfo[nameKey] as? String)
 
             return CandidateWindow(
                 id: CGWindowID(windowIDValue),
                 layer: layer,
-                area: area,
                 bounds: bounds,
                 name: name
             )
@@ -557,53 +628,19 @@ Selected text: \(selectedText ?? "None")
         if let focusedWindowBounds = focusedWindowBounds(from: appElement), !focusedWindowBounds.isNull {
             if let activeWindow = candidateWindows
                 .compactMap({ candidate -> (CandidateWindow, CGFloat)? in
-                    guard let candidateBounds = candidate.bounds else { return nil }
-                    let intersection = candidateBounds.intersection(focusedWindowBounds)
-                    guard !intersection.isNull else { return nil }
-                    let overlap = intersection.width * intersection.height
+                    guard candidate.layer == 0,
+                          let candidateBounds = candidate.bounds else { return nil }
+                    let overlap = intersectionOverUnion(candidateBounds, focusedWindowBounds)
+                    guard overlap >= 0.85 else { return nil }
+                    if let candidateName = candidate.name,
+                       let focusedWindowTitle,
+                       candidateName.caseInsensitiveCompare(focusedWindowTitle) != .orderedSame {
+                        return nil
+                    }
                     return (candidate, overlap)
                 })
-                .sorted(by: { lhs, rhs in
-                    if lhs.0.layer == rhs.0.layer {
-                        return lhs.1 > rhs.1
-                    }
-                    return lhs.0.layer < rhs.0.layer
-                })
+                .sorted(by: { $0.1 > $1.1 })
                     .first?.0 {
-                if let dataURL = captureWindowImage(
-                    windowID: activeWindow.id,
-                    fileType: .jpeg,
-                    mimeType: "image/jpeg",
-                    compression: screenshotCompressionPrimary,
-                    maxDimension: screenshotMaxDimension
-                ) {
-                    return (dataURL, "image/jpeg", nil)
-                }
-            }
-
-            if let focusedWindowTitle,
-               let activeWindow = candidateWindows
-                   .filter({ candidate in
-                       let normalizedName = candidate.name?
-                           .lowercased()
-                           .trimmingCharacters(in: .whitespacesAndNewlines)
-                       let normalizedTarget = focusedWindowTitle
-                           .lowercased()
-                           .trimmingCharacters(in: .whitespacesAndNewlines)
-                       guard let normalizedName, !normalizedName.isEmpty,
-                             !normalizedTarget.isEmpty else {
-                           return false
-                       }
-
-                       return normalizedName == normalizedTarget || normalizedName.contains(normalizedTarget)
-                   })
-                   .sorted(by: { lhs, rhs in
-                       if lhs.layer == rhs.layer {
-                           return lhs.area > rhs.area
-                       }
-                       return lhs.layer < rhs.layer
-                   })
-                   .first {
                 if let dataURL = captureWindowImage(
                     windowID: activeWindow.id,
                     fileType: .jpeg,
@@ -621,6 +658,15 @@ Selected text: \(selectedText ?? "None")
             nil,
             "Could not capture the active application window; broader screen capture is disabled."
         )
+    }
+
+    private func intersectionOverUnion(_ lhs: CGRect, _ rhs: CGRect) -> CGFloat {
+        let intersection = lhs.intersection(rhs)
+        guard !intersection.isNull else { return 0 }
+        let intersectionArea = intersection.width * intersection.height
+        let unionArea = (lhs.width * lhs.height) + (rhs.width * rhs.height) - intersectionArea
+        guard unionArea > 0 else { return 0 }
+        return intersectionArea / unionArea
     }
 
     private func captureWindowImage(

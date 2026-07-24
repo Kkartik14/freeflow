@@ -66,9 +66,9 @@ struct ProviderSettingsFields: View {
     private func commitAPIBaseURL() {
         let trimmed = apiBaseURLInput.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedBaseURL = trimmed.isEmpty ? AppState.defaultAPIBaseURL : trimmed
-        guard (try? ProviderEndpoint.parse(resolvedBaseURL, mode: .production)) != nil else {
+        guard (try? ProviderEndpoint.parse(resolvedBaseURL, mode: appState.providerEndpointMode)) != nil else {
             apiBaseURLInput = appState.apiBaseURL
-            appState.errorMessage = "Provider URL must be a valid HTTPS URL without embedded credentials or fragments."
+            appState.errorMessage = providerURLValidationMessage(name: "Provider URL")
             return
         }
         apiBaseURLInput = resolvedBaseURL
@@ -143,9 +143,9 @@ struct ProviderSettingsFields: View {
 
     private func commitTranscriptionAPIURL() {
         let trimmed = transcriptionAPIURLInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.isEmpty || (try? ProviderEndpoint.parse(trimmed, mode: .production)) != nil else {
+        guard trimmed.isEmpty || (try? ProviderEndpoint.parse(trimmed, mode: appState.providerEndpointMode)) != nil else {
             transcriptionAPIURLInput = appState.transcriptionAPIURL
-            appState.errorMessage = "Transcription URL must be a valid HTTPS URL without embedded credentials or fragments."
+            appState.errorMessage = providerURLValidationMessage(name: "Transcription URL")
             return
         }
         transcriptionAPIURLInput = trimmed
@@ -160,8 +160,25 @@ struct ProviderSettingsFields: View {
         appState.transcriptionAPIKey = trimmed
     }
 
+    private func providerURLValidationMessage(name: String) -> String {
+        if appState.allowLocalDevelopmentProviderEndpoints {
+            return "\(name) must use HTTPS, or HTTP with a loopback host such as localhost for local development. Embedded credentials and fragments are not allowed."
+        }
+        return "\(name) must be a valid HTTPS URL without embedded credentials or fragments."
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
+            Toggle(
+                "Allow HTTP for local development providers",
+                isOn: $appState.allowLocalDevelopmentProviderEndpoints
+            )
+            .toggleStyle(.switch)
+
+            Text("Only loopback addresses such as localhost, 127.0.0.1, and ::1 may use HTTP. Remote providers still require HTTPS.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
             Text("API Base URL")
                 .font(.caption.weight(.semibold))
 
@@ -1047,7 +1064,8 @@ struct GeneralSettingsView: View {
         Task {
             let valid = await TranscriptionService.validateAPIKey(
                 key,
-                baseURL: baseURL.isEmpty ? AppState.defaultAPIBaseURL : baseURL
+                baseURL: baseURL.isEmpty ? AppState.defaultAPIBaseURL : baseURL,
+                allowLocalDevelopmentHTTP: appState.allowLocalDevelopmentProviderEndpoints
             )
             await MainActor.run {
                 isValidatingKey = false
@@ -1760,7 +1778,8 @@ struct PromptsSettingsView: View {
             baseURL: appState.apiBaseURL,
             preferredModel: appState.postProcessingModel,
             preferredFallbackModel: appState.postProcessingFallbackModel,
-            instructionExecutionGuardEnabled: appState.instructionExecutionGuardEnabled
+            instructionExecutionGuardEnabled: appState.instructionExecutionGuardEnabled,
+            allowLocalDevelopmentHTTP: appState.allowLocalDevelopmentProviderEndpoints
         )
         let input = systemTestInput
         let customPrompt = appState.customSystemPrompt

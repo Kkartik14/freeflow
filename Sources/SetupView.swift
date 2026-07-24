@@ -1145,7 +1145,11 @@ struct SetupView: View {
         keyValidationError = nil
 
         Task {
-            let valid = await TranscriptionService.validateAPIKey(key, baseURL: resolvedBaseURL)
+            let valid = await TranscriptionService.validateAPIKey(
+                key,
+                baseURL: resolvedBaseURL,
+                allowLocalDevelopmentHTTP: appState.allowLocalDevelopmentProviderEndpoints
+            )
             await MainActor.run {
                 isValidatingKey = false
                 if valid {

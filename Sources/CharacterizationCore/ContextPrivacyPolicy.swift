@@ -92,6 +92,7 @@ enum ProviderEndpointError: LocalizedError, Equatable {
     case nonLoopbackDevelopmentHost
     case credentialsNotAllowed
     case fragmentNotAllowed
+    case invalidPort
 
     var errorDescription: String? {
         switch self {
@@ -102,6 +103,7 @@ enum ProviderEndpointError: LocalizedError, Equatable {
         case .nonLoopbackDevelopmentHost: return "Insecure local development endpoints must use a loopback host."
         case .credentialsNotAllowed: return "Provider endpoint credentials are not allowed in the URL."
         case .fragmentNotAllowed: return "Provider endpoint fragments are not allowed."
+        case .invalidPort: return "Provider endpoint port must be between 1 and 65535."
         }
     }
 }
@@ -113,6 +115,7 @@ struct ProviderEndpoint: Equatable, Sendable {
     static func parse(_ rawValue: String, mode: ProviderEndpointMode) throws -> ProviderEndpoint {
         let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw ProviderEndpointError.empty }
+        guard hasValidPercentEscapes(trimmed) else { throw ProviderEndpointError.malformed }
         guard var components = URLComponents(string: trimmed),
               let scheme = components.scheme?.lowercased(),
               let host = components.host?.lowercased(),
@@ -123,6 +126,9 @@ struct ProviderEndpoint: Equatable, Sendable {
             throw ProviderEndpointError.credentialsNotAllowed
         }
         guard components.fragment == nil else { throw ProviderEndpointError.fragmentNotAllowed }
+        if let port = components.port, !(1...65_535).contains(port) {
+            throw ProviderEndpointError.invalidPort
+        }
         guard scheme == "https" || scheme == "http" else {
             throw ProviderEndpointError.unsupportedScheme
         }
@@ -135,8 +141,9 @@ struct ProviderEndpoint: Equatable, Sendable {
         }
 
         components.scheme = scheme
-        if components.path.count > 1, components.path.hasSuffix("/") {
-            components.path.removeLast()
+        while components.percentEncodedPath.count > 1,
+              components.percentEncodedPath.hasSuffix("/") {
+            components.percentEncodedPath.removeLast()
         }
         guard let normalizedURL = components.url else { throw ProviderEndpointError.malformed }
         return ProviderEndpoint(components: components, baseURL: normalizedURL)
@@ -144,7 +151,7 @@ struct ProviderEndpoint: Equatable, Sendable {
 
     func restURL(appending pathComponents: [String]) -> URL {
         var result = components
-        var path = result.path
+        var path = result.percentEncodedPath
         for component in pathComponents where !component.isEmpty {
             if !path.hasSuffix("/") { path += "/" }
             path += component.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? component
@@ -156,10 +163,10 @@ struct ProviderEndpoint: Equatable, Sendable {
     func realtimeURL() -> URL {
         var result = components
         result.scheme = result.scheme == "https" ? "wss" : "ws"
-        var path = result.path
+        var path = result.percentEncodedPath
         if path.hasSuffix("/") { path.removeLast() }
         path += path.hasSuffix("/v1") ? "/realtime" : "/v1/realtime"
-        result.path = path
+        result.percentEncodedPath = path
         var queryItems = result.queryItems ?? []
         if !queryItems.contains(where: { $0.name == "intent" }) {
             queryItems.append(URLQueryItem(name: "intent", value: "transcription"))
@@ -184,6 +191,24 @@ struct ProviderEndpoint: Equatable, Sendable {
         }
         return octets.allSatisfy { UInt8($0) != nil }
     }
+
+    private static func hasValidPercentEscapes(_ value: String) -> Bool {
+        let scalars = Array(value.unicodeScalars)
+        var index = 0
+        while index < scalars.count {
+            guard scalars[index] == "%" else {
+                index += 1
+                continue
+            }
+            guard index + 2 < scalars.count,
+                  scalars[index + 1].properties.isHexDigit,
+                  scalars[index + 2].properties.isHexDigit else {
+                return false
+            }
+            index += 3
+        }
+        return true
+    }
 }
 
 struct DeliveryFocusedElement: Equatable, Sendable {
@@ -200,10 +225,48 @@ struct DeliveryFocusedElement: Equatable, Sendable {
 }
 
 struct DeliveryTarget: Equatable, Sendable {
+    let focusIdentity: UUID
     let processIdentifier: Int32
     let bundleIdentifier: String?
     let windowTitle: String?
     let focusedElement: DeliveryFocusedElement
+}
+
+enum ProviderRedirectPolicy {
+    static func allowsRedirect(from source: URL?, to destination: URL?) -> Bool {
+        guard let source,
+              let destination,
+              let sourceComponents = URLComponents(url: source, resolvingAgainstBaseURL: false),
+              let destinationComponents = URLComponents(url: destination, resolvingAgainstBaseURL: false),
+              let sourceScheme = sourceComponents.scheme?.lowercased(),
+              let destinationScheme = destinationComponents.scheme?.lowercased(),
+              let sourceHost = sourceComponents.host?.lowercased(),
+              let destinationHost = destinationComponents.host?.lowercased() else {
+            return false
+        }
+        guard sourceScheme == destinationScheme,
+              sourceHost == destinationHost,
+              effectivePort(for: sourceComponents) == effectivePort(for: destinationComponents) else {
+            return false
+        }
+        if sourceScheme == "https" {
+            return true
+        }
+        guard sourceScheme == "http" else { return false }
+        return (try? ProviderEndpoint.parse(
+            destination.absoluteString,
+            mode: .localDevelopment
+        )) != nil
+    }
+
+    private static func effectivePort(for components: URLComponents) -> Int? {
+        if let port = components.port { return port }
+        switch components.scheme?.lowercased() {
+        case "https": return 443
+        case "http": return 80
+        default: return nil
+        }
+    }
 }
 
 enum DeliveryDecision: Equatable, Sendable {

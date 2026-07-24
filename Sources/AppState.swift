@@ -121,10 +121,15 @@ private struct PreservedPasteboardSnapshot {
     }
 }
 
-private struct PendingClipboardRestore {
+private struct PendingClipboardRestore: @unchecked Sendable {
     let snapshot: PreservedPasteboardSnapshot
     let expectedChangeCount: Int
     let writtenTranscript: String
+}
+
+private struct ScheduledClipboardRestore: @unchecked Sendable {
+    let generation: DeliveryGeneration
+    let restore: PendingClipboardRestore
 }
 
 private struct TranscriptCommandParsingResult {
@@ -194,6 +199,8 @@ private enum SessionIntent {
 }
 
 final class AppState: ObservableObject, @unchecked Sendable {
+    private static let allowLocalDevelopmentProviderEndpointsStorageKey =
+        "allow_local_development_provider_endpoints"
     private let apiKeyStorageKey = "groq_api_key"
     private let apiBaseURLStorageKey = "api_base_url"
     private let transcriptionModelStorageKey = "transcription_model"
@@ -296,6 +303,19 @@ final class AppState: ObservableObject, @unchecked Sendable {
     @Published var apiBaseURL: String {
         didSet {
             persistAPIBaseURL(apiBaseURL)
+            rebuildContextService()
+        }
+    }
+
+    @Published var allowLocalDevelopmentProviderEndpoints: Bool {
+        didSet {
+            UserDefaults.standard.set(
+                allowLocalDevelopmentProviderEndpoints,
+                forKey: Self.allowLocalDevelopmentProviderEndpointsStorageKey
+            )
+            if !allowLocalDevelopmentProviderEndpoints {
+                normalizeProviderURLsForProduction()
+            }
             rebuildContextService()
         }
     }
@@ -609,7 +629,9 @@ final class AppState: ObservableObject, @unchecked Sendable {
     private var activeAudioRecordingSessionID: RecordingSessionID?
     private var currentSessionIntent: SessionIntent = .dictation
     private var activeDeliveryTarget: DeliveryTarget?
+    private var activeSelectionSnapshot: AppSelectionSnapshot?
     private var deliveryGenerationGate = DeliveryGenerationGate()
+    private var scheduledClipboardRestore: ScheduledClipboardRestore?
     private var pendingSelectionSnapshot: AppSelectionSnapshot?
     private var pendingManualCommandInvocation = false
     private var pendingShortcutStartTask: Task<Void, Never>?
@@ -632,12 +654,21 @@ final class AppState: ObservableObject, @unchecked Sendable {
         UserDefaults.standard.removeObject(forKey: "force_http2_transcription")
         let hasCompletedSetup = UserDefaults.standard.bool(forKey: "hasCompletedSetup")
         let apiKey = Self.loadStoredAPIKey(account: apiKeyStorageKey)
-        let apiBaseURL = Self.loadStoredAPIBaseURL(account: "api_base_url")
+        let allowLocalDevelopmentProviderEndpoints = UserDefaults.standard.bool(
+            forKey: Self.allowLocalDevelopmentProviderEndpointsStorageKey
+        )
+        let providerEndpointMode: ProviderEndpointMode = allowLocalDevelopmentProviderEndpoints
+            ? .localDevelopment
+            : .production
+        let apiBaseURL = Self.loadStoredAPIBaseURL(
+            account: "api_base_url",
+            mode: providerEndpointMode
+        )
         let transcriptionModel = UserDefaults.standard.string(forKey: transcriptionModelStorageKey) ?? Self.defaultTranscriptionModel
         let storedTranscriptionAPIURL = Self.loadOptionalStoredAPIValue(account: transcriptionAPIURLStorageKey)
         let transcriptionAPIURL = (try? ProviderEndpoint.parse(
             storedTranscriptionAPIURL,
-            mode: .production
+            mode: providerEndpointMode
         )) == nil ? "" : storedTranscriptionAPIURL
         let transcriptionAPIKey = Self.loadStoredAPIKey(account: transcriptionAPIKeyStorageKey)
         let postProcessingModel = UserDefaults.standard.string(forKey: postProcessingModelStorageKey) ?? Self.defaultPostProcessingModel
@@ -737,11 +768,13 @@ final class AppState: ObservableObject, @unchecked Sendable {
             baseURL: apiBaseURL,
             customContextPrompt: customContextPrompt,
             contextModel: contextModel,
-            contextScreenshotMaxDimension: contextScreenshotMaxDimension
+            contextScreenshotMaxDimension: contextScreenshotMaxDimension,
+            allowLocalDevelopmentHTTP: allowLocalDevelopmentProviderEndpoints
         )
         self.hasCompletedSetup = hasCompletedSetup
         self.apiKey = apiKey
         self.apiBaseURL = apiBaseURL
+        self.allowLocalDevelopmentProviderEndpoints = allowLocalDevelopmentProviderEndpoints
         self.transcriptionAPIURL = transcriptionAPIURL
         self.transcriptionAPIKey = transcriptionAPIKey
         self.transcriptionModel = transcriptionModel
@@ -872,10 +905,13 @@ final class AppState: ObservableObject, @unchecked Sendable {
         let didNormalize: Bool
     }
 
-    private static func loadStoredAPIBaseURL(account: String) -> String {
+    private static func loadStoredAPIBaseURL(
+        account: String,
+        mode: ProviderEndpointMode
+    ) -> String {
         if let stored = AppSettingsStorage.load(account: account) {
             let trimmed = stored.trimmingCharacters(in: .whitespacesAndNewlines)
-            if (try? ProviderEndpoint.parse(trimmed, mode: .production)) != nil {
+            if (try? ProviderEndpoint.parse(trimmed, mode: mode)) != nil {
                 return trimmed
             }
         }
@@ -974,14 +1010,16 @@ final class AppState: ObservableObject, @unchecked Sendable {
         baseURL: String,
         customContextPrompt: String,
         contextModel: String,
-        contextScreenshotMaxDimension: Int
+        contextScreenshotMaxDimension: Int,
+        allowLocalDevelopmentHTTP: Bool = false
     ) -> AppContextService {
         AppContextService(
             apiKey: apiKey,
             baseURL: baseURL,
             customContextPrompt: customContextPrompt,
             contextModel: contextModel,
-            screenshotMaxDimension: CGFloat(normalizedContextScreenshotMaxDimension(contextScreenshotMaxDimension))
+            screenshotMaxDimension: CGFloat(normalizedContextScreenshotMaxDimension(contextScreenshotMaxDimension)),
+            allowLocalDevelopmentHTTP: allowLocalDevelopmentHTTP
         )
     }
 
@@ -991,8 +1029,13 @@ final class AppState: ObservableObject, @unchecked Sendable {
             baseURL: apiBaseURL,
             customContextPrompt: customContextPrompt,
             contextModel: contextModel,
-            contextScreenshotMaxDimension: contextScreenshotMaxDimension
+            contextScreenshotMaxDimension: contextScreenshotMaxDimension,
+            allowLocalDevelopmentHTTP: allowLocalDevelopmentProviderEndpoints
         )
+    }
+
+    var providerEndpointMode: ProviderEndpointMode {
+        allowLocalDevelopmentProviderEndpoints ? .localDevelopment : .production
     }
 
     private func rebuildContextService() {
@@ -1003,7 +1046,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty || trimmed == Self.defaultAPIBaseURL {
             AppSettingsStorage.delete(account: apiBaseURLStorageKey)
-        } else if (try? ProviderEndpoint.parse(trimmed, mode: .production)) != nil {
+        } else if (try? ProviderEndpoint.parse(trimmed, mode: providerEndpointMode)) != nil {
             AppSettingsStorage.save(trimmed, account: apiBaseURLStorageKey)
         }
     }
@@ -1012,8 +1055,19 @@ final class AppState: ObservableObject, @unchecked Sendable {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
             AppSettingsStorage.delete(account: transcriptionAPIURLStorageKey)
-        } else if (try? ProviderEndpoint.parse(trimmed, mode: .production)) != nil {
+        } else if (try? ProviderEndpoint.parse(trimmed, mode: providerEndpointMode)) != nil {
             AppSettingsStorage.save(trimmed, account: transcriptionAPIURLStorageKey)
+        }
+    }
+
+    private func normalizeProviderURLsForProduction() {
+        if (try? ProviderEndpoint.parse(apiBaseURL, mode: .production)) == nil {
+            apiBaseURL = Self.defaultAPIBaseURL
+        }
+        let trimmedTranscriptionURL = transcriptionAPIURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedTranscriptionURL.isEmpty,
+           (try? ProviderEndpoint.parse(trimmedTranscriptionURL, mode: .production)) == nil {
+            transcriptionAPIURL = ""
         }
     }
 
@@ -1054,7 +1108,8 @@ final class AppState: ObservableObject, @unchecked Sendable {
             apiKey: resolvedTranscriptionAPIKey,
             baseURL: resolvedTranscriptionBaseURL,
             transcriptionModel: transcriptionModel,
-            language: resolvedTranscriptionLanguage
+            language: resolvedTranscriptionLanguage,
+            allowLocalDevelopmentHTTP: allowLocalDevelopmentProviderEndpoints
         )
     }
 
@@ -1185,6 +1240,13 @@ final class AppState: ObservableObject, @unchecked Sendable {
     func retryTranscription(item: PipelineHistoryItem) {
         guard let audioFileName = item.audioFileName else { return }
         guard !retryingItemIDs.contains(item.id) else { return }
+        if item.intent != .dictation {
+            guard let selectedText = item.selectedText,
+                  ContextTextPolicy.isValidEditSelection(selectedText) else {
+                errorMessage = "This older Edit Mode run contains a selection that is too large to retry safely."
+                return
+            }
+        }
 
         retryingItemIDs.insert(item.id)
 
@@ -1213,7 +1275,8 @@ final class AppState: ObservableObject, @unchecked Sendable {
             baseURL: apiBaseURL,
             preferredModel: postProcessingModel,
             preferredFallbackModel: postProcessingFallbackModel,
-            instructionExecutionGuardEnabled: instructionExecutionGuardEnabled
+            instructionExecutionGuardEnabled: instructionExecutionGuardEnabled,
+            allowLocalDevelopmentHTTP: allowLocalDevelopmentProviderEndpoints
         )
         let capturedCustomVocabulary = customVocabulary
         let capturedCustomSystemPrompt = customSystemPrompt
@@ -1850,7 +1913,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
         contextCaptureTask = nil
         contextCaptureGenerationGate.invalidateAll()
         capturedContext = nil
-        activeDeliveryTarget = nil
+        releaseActiveDeliveryTarget()
         currentSessionIntent = .dictation
         isRecording = false
         errorMessage = nil
@@ -1880,7 +1943,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
         contextCaptureTask = nil
         contextCaptureGenerationGate.invalidateAll()
         capturedContext = nil
-        activeDeliveryTarget = nil
+        releaseActiveDeliveryTarget()
         shortcutSessionController.reset()
         activeRecordingTriggerMode = nil
         currentSessionIntent = .dictation
@@ -2059,7 +2122,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
             startedAt: t0
         ) else { return }
         guard ensureMicrophoneAccess() else {
-            activeDeliveryTarget = nil
+            releaseActiveDeliveryTarget()
             return
         }
         os_log(.info, log: recordingLog, "mic access check passed: %.3fms", (CFAbsoluteTimeGetCurrent() - t0) * 1000)
@@ -2109,7 +2172,10 @@ final class AppState: ObservableObject, @unchecked Sendable {
         }
 
         currentSessionIntent = resolvedIntent
+        releaseActiveDeliveryTarget()
         activeDeliveryTarget = selectionSnapshot.deliveryTarget
+        activeSelectionSnapshot = selectionSnapshot
+        finishScheduledClipboardRestore()
         deliveryGenerationGate.invalidateAll()
         overlayManager.setRecordingTriggerMode(triggerMode, animated: false)
         return true
@@ -2211,7 +2277,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
         pendingMicrophonePermissionTriggerMode = triggerMode
         pendingMicrophonePermissionSelectionSnapshot = selectionSnapshot
         pendingMicrophonePermissionManualCommandRequested = manualCommandRequested
-        activeDeliveryTarget = nil
+        releaseActiveDeliveryTarget()
         hotkeyManager.stop()
         shortcutSessionController.reset()
         activeRecordingTriggerMode = nil
@@ -2346,7 +2412,10 @@ final class AppState: ObservableObject, @unchecked Sendable {
                     guard self.activeAudioRecordingSessionID == sessionID,
                           self.isRecording,
                           self.activeRecordingTriggerMode != nil else { return }
-                    self.startContextCapture(sessionID: sessionID)
+                    self.startContextCapture(
+                        sessionID: sessionID,
+                        selectionSnapshot: self.activeSelectionSnapshot
+                    )
                     self.audioLevelCancellable = self.audioRecorder.$audioLevel
                         .receive(on: DispatchQueue.main)
                         .sink { [weak self] level in
@@ -2375,7 +2444,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
         contextCaptureTask = nil
         contextCaptureGenerationGate.invalidateAll()
         capturedContext = nil
-        activeDeliveryTarget = nil
+        releaseActiveDeliveryTarget()
         tearDownRealtimeService()
         audioRecorder.cleanup()
         restoreAudioInterruptionIfNeeded()
@@ -2733,6 +2802,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
         currentSessionIntent = .dictation
         let sessionDeliveryTarget = activeDeliveryTarget
         activeDeliveryTarget = nil
+        activeSelectionSnapshot = nil
         audioRecorder.onRecordingReady = nil
         audioRecorder.onRecordingFailure = nil
         audioLevelCancellable?.cancel()
@@ -2792,7 +2862,8 @@ final class AppState: ObservableObject, @unchecked Sendable {
             baseURL: apiBaseURL,
             preferredModel: postProcessingModel,
             preferredFallbackModel: postProcessingFallbackModel,
-            instructionExecutionGuardEnabled: instructionExecutionGuardEnabled
+            instructionExecutionGuardEnabled: instructionExecutionGuardEnabled,
+            allowLocalDevelopmentHTTP: allowLocalDevelopmentProviderEndpoints
         )
 
             let activeRealtime = self.realtimeService
@@ -3031,10 +3102,22 @@ final class AppState: ObservableObject, @unchecked Sendable {
         intent: SessionIntent,
         audioFileName: String? = nil
     ) {
+        let persistedSelectedText = intent.persistedSelectedText
+        if let persistedSelectedText,
+           !ContextTextPolicy.isValidEditSelection(persistedSelectedText) {
+            if let audioFileName {
+                Self.deleteAudioFile(audioFileName)
+            }
+            errorMessage = "The Edit Mode selection exceeded the history size limit, so this run was not retained."
+            return
+        }
+        let boundedCapturedSelection = context.selectedText.map {
+            ContextTextPolicy.contextSelection($0).text
+        }
         let newEntry = PipelineHistoryItem(
             intent: intent.persistedIntent,
-            selectedText: intent.persistedSelectedText,
-            capturedSelection: context.selectedText,
+            selectedText: persistedSelectedText,
+            capturedSelection: boundedCapturedSelection,
             timestamp: Date(),
             rawTranscript: rawTranscript,
             postProcessedTranscript: postProcessedTranscript,
@@ -3077,7 +3160,8 @@ final class AppState: ObservableObject, @unchecked Sendable {
             baseURL: trimmedBase,
             apiKey: resolvedTranscriptionAPIKey,
             model: model,
-            language: resolvedTranscriptionLanguage
+            language: resolvedTranscriptionLanguage,
+            allowLocalDevelopmentHTTP: allowLocalDevelopmentProviderEndpoints
         )
         let service = RealtimeTranscriptionService(config: config)
         do {
@@ -3099,7 +3183,10 @@ final class AppState: ObservableObject, @unchecked Sendable {
         realtimeService = nil
     }
 
-    private func startContextCapture(sessionID: RecordingSessionID) {
+    private func startContextCapture(
+        sessionID: RecordingSessionID,
+        selectionSnapshot: AppSelectionSnapshot?
+    ) {
         contextCaptureTask?.cancel()
         let generation = contextCaptureGenerationGate.begin()
         capturedContext = nil
@@ -3110,7 +3197,8 @@ final class AppState: ObservableObject, @unchecked Sendable {
 
         contextCaptureTask = Task { [weak self] in
             guard let self else { return nil }
-            let context = await self.contextService.collectContext()
+            guard let selectionSnapshot else { return nil }
+            let context = await self.contextService.collectContext(for: selectionSnapshot)
             guard !Task.isCancelled else { return nil }
             await MainActor.run {
                 guard self.contextCaptureGenerationGate.accepts(generation),
@@ -3223,7 +3311,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
             contextCaptureTask = nil
             contextCaptureGenerationGate.invalidateAll()
             capturedContext = nil
-            activeDeliveryTarget = nil
+            releaseActiveDeliveryTarget()
             isRecording = false
             restoreAudioInterruptionIfNeeded()
             shortcutSessionController.reset()
@@ -3435,12 +3523,18 @@ final class AppState: ObservableObject, @unchecked Sendable {
         expectedTarget: DeliveryTarget?,
         shouldPressEnter: Bool
     ) {
+        finishScheduledClipboardRestore()
         let generation = deliveryGenerationGate.begin()
         performAfterShortcutReleased { [weak self] in
-            guard let self, self.deliveryGenerationGate.accepts(generation) else { return }
-            let currentTarget = self.contextService.collectDeliveryTarget()
+            guard let self else { return }
+            guard self.deliveryGenerationGate.accepts(generation) else {
+                self.contextService.releaseDeliveryTarget(expectedTarget)
+                return
+            }
+            let currentTarget = self.contextService.revalidatedDeliveryTarget(matching: expectedTarget)
             guard DeliveryPolicy.decision(expected: expectedTarget, current: currentTarget) == .deliver else {
                 _ = self.writeTranscriptToPasteboard(transcript, preserveOriginal: false)
+                self.contextService.releaseDeliveryTarget(expectedTarget)
                 self.deliveryGenerationGate.invalidate(generation)
                 self.statusText = "Focus changed — copied; paste manually"
                 self.debugStatusMessage = "Synthetic paste blocked because the focused target changed"
@@ -3452,26 +3546,40 @@ final class AppState: ObservableObject, @unchecked Sendable {
             }
 
             let pendingClipboardRestore = self.writeTranscriptToPasteboard(transcript)
+            if let pendingClipboardRestore {
+                self.scheduledClipboardRestore = ScheduledClipboardRestore(
+                    generation: generation,
+                    restore: pendingClipboardRestore
+                )
+            }
             self.pasteAtCursor()
             if shouldPressEnter {
                 self.pressEnterAfterPaste(
                     expectedTarget: expectedTarget,
                     generation: generation
                 ) {
+                    self.contextService.releaseDeliveryTarget(expectedTarget)
                     self.restoreClipboardIfNeeded(pendingClipboardRestore, generation: generation)
                 }
             } else {
+                self.contextService.releaseDeliveryTarget(expectedTarget)
                 self.restoreClipboardIfNeeded(pendingClipboardRestore, generation: generation)
             }
         }
     }
 
     private func deliverEnterOnly(expectedTarget: DeliveryTarget?) {
+        finishScheduledClipboardRestore()
         let generation = deliveryGenerationGate.begin()
         performAfterShortcutReleased { [weak self] in
-            guard let self, self.deliveryGenerationGate.accepts(generation) else { return }
-            let currentTarget = self.contextService.collectDeliveryTarget()
+            guard let self else { return }
+            guard self.deliveryGenerationGate.accepts(generation) else {
+                self.contextService.releaseDeliveryTarget(expectedTarget)
+                return
+            }
+            let currentTarget = self.contextService.revalidatedDeliveryTarget(matching: expectedTarget)
             guard DeliveryPolicy.decision(expected: expectedTarget, current: currentTarget) == .deliver else {
+                self.contextService.releaseDeliveryTarget(expectedTarget)
                 self.deliveryGenerationGate.invalidate(generation)
                 self.statusText = "Focus changed — Enter not pressed"
                 self.debugStatusMessage = "Synthetic Enter blocked because the focused target changed"
@@ -3482,8 +3590,15 @@ final class AppState: ObservableObject, @unchecked Sendable {
                 return
             }
             self.pressEnter()
+            self.contextService.releaseDeliveryTarget(expectedTarget)
             self.deliveryGenerationGate.invalidate(generation)
         }
+    }
+
+    private func releaseActiveDeliveryTarget() {
+        contextService.releaseDeliveryTarget(activeDeliveryTarget)
+        activeDeliveryTarget = nil
+        activeSelectionSnapshot = nil
     }
 
     /// Writes the final transcript to the system pasteboard.
@@ -3565,27 +3680,39 @@ final class AppState: ObservableObject, @unchecked Sendable {
         // the pre-dictation clipboard instead of the transcript.
         DispatchQueue.main.asyncAfter(deadline: .now() + clipboardRestoreDelay) { [weak self] in
             guard let self else { return }
-            defer {
-                if let generation {
-                    self.deliveryGenerationGate.invalidate(generation)
-                }
+            guard let generation,
+                  self.deliveryGenerationGate.accepts(generation),
+                  self.scheduledClipboardRestore?.generation == generation else {
+                return
             }
-            let pasteboard = NSPasteboard.general
-            // A bare changeCount check is too strict: browsers, iCloud Universal
-            // Clipboard sync, and other background apps bump the change count
-            // without the user copying anything, which left the transcript
-            // stranded on the clipboard. Restore when nothing changed, or when the
-            // clipboard still holds exactly the transcript we wrote (so the user
-            // has not deliberately copied something new that we would clobber).
-            let clipboardStillHoldsTranscript =
-                pasteboard.string(forType: .string) == pendingRestore.writtenTranscript
-            guard pasteboard.changeCount == pendingRestore.expectedChangeCount
-                || clipboardStillHoldsTranscript else { return }
-            pendingRestore.snapshot.restore(to: pasteboard)
+            self.scheduledClipboardRestore = nil
+            self.restoreClipboardSnapshotIfUnchanged(pendingRestore)
+            self.deliveryGenerationGate.invalidate(generation)
         }
     }
 
-    private func performAfterShortcutReleased(attempt: Int = 0, action: @escaping () -> Void) {
+    private func finishScheduledClipboardRestore() {
+        guard let scheduledClipboardRestore else { return }
+        self.scheduledClipboardRestore = nil
+        restoreClipboardSnapshotIfUnchanged(scheduledClipboardRestore.restore)
+        deliveryGenerationGate.invalidate(scheduledClipboardRestore.generation)
+    }
+
+    private func restoreClipboardSnapshotIfUnchanged(_ pendingRestore: PendingClipboardRestore) {
+        let pasteboard = NSPasteboard.general
+        // Background clipboard synchronization can bump changeCount. Restore only
+        // when the pasteboard is unchanged or still contains our exact transcript.
+        let clipboardStillHoldsTranscript =
+            pasteboard.string(forType: .string) == pendingRestore.writtenTranscript
+        guard pasteboard.changeCount == pendingRestore.expectedChangeCount
+            || clipboardStillHoldsTranscript else { return }
+        pendingRestore.snapshot.restore(to: pasteboard)
+    }
+
+    private func performAfterShortcutReleased(
+        attempt: Int = 0,
+        action: @escaping @Sendable () -> Void
+    ) {
         let maxAttempts = 24
         if hotkeyManager.hasPressedShortcutInputs && attempt < maxAttempts {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) { [weak self] in
@@ -3602,7 +3729,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
     private func pressEnterAfterPaste(
         expectedTarget: DeliveryTarget?,
         generation: DeliveryGeneration,
-        completion: (() -> Void)? = nil
+        completion: (@Sendable () -> Void)? = nil
     ) {
         DispatchQueue.main.asyncAfter(deadline: .now() + pressEnterAfterPasteDelay) { [weak self] in
             guard let self else { return }
@@ -3610,7 +3737,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
                 completion?()
                 return
             }
-            let currentTarget = self.contextService.collectDeliveryTarget()
+            let currentTarget = self.contextService.revalidatedDeliveryTarget(matching: expectedTarget)
             if DeliveryPolicy.decision(expected: expectedTarget, current: currentTarget) == .deliver {
                 self.pressEnter()
             } else {

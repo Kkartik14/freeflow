@@ -272,6 +272,9 @@ Behavior:
         guard !trimmedSelectedText.isEmpty else {
             throw PostProcessingError.invalidInput("Selected text must not be empty")
         }
+        guard ContextTextPolicy.isValidEditSelection(selectedText) else {
+            throw PostProcessingError.invalidInput("Selected text exceeds the Edit Mode size limit")
+        }
         guard !trimmedVoiceCommand.isEmpty else {
             throw PostProcessingError.invalidInput("Voice command must not be empty")
         }

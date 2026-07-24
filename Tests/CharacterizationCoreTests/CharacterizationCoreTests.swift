@@ -62,6 +62,12 @@ final class RealtimeEndpointCharacterizationTests: XCTestCase {
         let url = RealtimeEndpoint.deriveWebSocketURL(baseURL: "https://api.example.com/proxy/v1/")
 
         XCTAssertEqual(url?.absoluteString, "wss://api.example.com/proxy/v1/realtime?intent=transcription")
+        XCTAssertEqual(
+            RealtimeEndpoint.deriveWebSocketURL(
+                baseURL: "https://api.example.com/proxy/v1///"
+            )?.absoluteString,
+            "wss://api.example.com/proxy/v1/realtime?intent=transcription"
+        )
     }
 
     func testLocalHTTPRequiresExplicitDevelopmentModeAndWebSocketSchemesAreRejected() {
@@ -338,6 +344,9 @@ final class ProviderEndpointTests: XCTestCase {
             "ws://api.example.com/v1",
             "https://user:pass@api.example.com/v1",
             "https://api.example.com/v1#fragment",
+            "https://api.example.com:99999/v1",
+            "https://api.example.com/%zz",
+            "https://api.example.com/%",
             "file:///tmp/provider",
             "/relative/path",
         ] {
@@ -369,10 +378,79 @@ final class ProviderEndpointTests: XCTestCase {
             "wss://api.example.com/proxy/v1/realtime?region=in&intent=transcription"
         )
     }
+
+    func testEncodedPathsRemainEncodedWithoutCrashingOrChangingMeaning() throws {
+        let cases = [
+            ("a%20b", "a%20b"),
+            ("%2Fsecret", "%2Fsecret"),
+            ("a%252Fb", "a%252Fb"),
+        ]
+
+        for (input, expected) in cases {
+            let endpoint = try ProviderEndpoint.parse(
+                "https://api.example.com/\(input)",
+                mode: .production
+            )
+            XCTAssertEqual(
+                endpoint.restURL(appending: ["models"]).absoluteString,
+                "https://api.example.com/\(expected)/models"
+            )
+            XCTAssertEqual(
+                endpoint.realtimeURL().absoluteString,
+                "wss://api.example.com/\(expected)/v1/realtime?intent=transcription"
+            )
+        }
+    }
+
+    func testAllTrailingSlashesAreNormalized() throws {
+        for raw in [
+            "https://api.example.com/v1/",
+            "https://api.example.com/v1///",
+        ] {
+            let endpoint = try ProviderEndpoint.parse(raw, mode: .production)
+            XCTAssertEqual(
+                endpoint.restURL(appending: ["models"]).absoluteString,
+                "https://api.example.com/v1/models"
+            )
+            XCTAssertEqual(
+                endpoint.realtimeURL().absoluteString,
+                "wss://api.example.com/v1/realtime?intent=transcription"
+            )
+        }
+    }
+}
+
+final class ProviderRedirectPolicyTests: XCTestCase {
+    func testAllowsOnlySameOriginSecureRedirects() {
+        XCTAssertTrue(ProviderRedirectPolicy.allowsRedirect(
+            from: URL(string: "https://api.example.com/v1/request"),
+            to: URL(string: "https://api.example.com/v1/redirected")
+        ))
+        XCTAssertFalse(ProviderRedirectPolicy.allowsRedirect(
+            from: URL(string: "https://api.example.com/v1/request"),
+            to: URL(string: "http://api.example.com/v1/redirected")
+        ))
+        XCTAssertFalse(ProviderRedirectPolicy.allowsRedirect(
+            from: URL(string: "https://api.example.com/v1/request"),
+            to: URL(string: "https://attacker.example/v1/redirected")
+        ))
+    }
+
+    func testAllowsSameOriginLoopbackDevelopmentRedirectOnly() {
+        XCTAssertTrue(ProviderRedirectPolicy.allowsRedirect(
+            from: URL(string: "http://127.0.0.1:8080/v1/request"),
+            to: URL(string: "http://127.0.0.1:8080/v1/redirected")
+        ))
+        XCTAssertFalse(ProviderRedirectPolicy.allowsRedirect(
+            from: URL(string: "http://127.0.0.1:8080/v1/request"),
+            to: URL(string: "http://127.0.0.1:8081/v1/redirected")
+        ))
+    }
 }
 
 final class DeliveryPolicyTests: XCTestCase {
     private let target = DeliveryTarget(
+        focusIdentity: UUID(uuidString: "E9A562ED-179D-49D0-A6D9-B3A74D8810B7")!,
         processIdentifier: 42,
         bundleIdentifier: "com.example.editor",
         windowTitle: "Document",
@@ -393,6 +471,7 @@ final class DeliveryPolicyTests: XCTestCase {
             DeliveryPolicy.decision(
                 expected: target,
                 current: DeliveryTarget(
+                    focusIdentity: target.focusIdentity,
                     processIdentifier: 99,
                     bundleIdentifier: target.bundleIdentifier,
                     windowTitle: target.windowTitle,
@@ -405,12 +484,28 @@ final class DeliveryPolicyTests: XCTestCase {
             DeliveryPolicy.decision(
                 expected: target,
                 current: DeliveryTarget(
+                    focusIdentity: target.focusIdentity,
                     processIdentifier: target.processIdentifier,
                     bundleIdentifier: target.bundleIdentifier,
                     windowTitle: "Other Document",
                     focusedElement: target.focusedElement
                 )
             ),
+            .copyOnly
+        )
+    }
+
+    func testDistinctFocusedElementsWithIdenticalMetadataAreRejected() {
+        let replacement = DeliveryTarget(
+            focusIdentity: UUID(uuidString: "5975894D-3C17-48F9-B7E2-F2AE8F836EF4")!,
+            processIdentifier: target.processIdentifier,
+            bundleIdentifier: target.bundleIdentifier,
+            windowTitle: target.windowTitle,
+            focusedElement: target.focusedElement
+        )
+
+        XCTAssertEqual(
+            DeliveryPolicy.decision(expected: target, current: replacement),
             .copyOnly
         )
     }
@@ -1141,6 +1236,53 @@ final class PipelineHistoryStoreCharacterizationTests: XCTestCase {
 
         _ = try store.append(makeItem(index: 4, audioFileName: "four.wav"), maxCount: 10)
         XCTAssertEqual(try store.trim(to: -1), ["four.wav"])
+        XCTAssertTrue(store.loadAllHistory().isEmpty)
+    }
+
+    func testHistoryRejectsOversizedSensitiveSelections() {
+        let store = PipelineHistoryStore(storage: .inMemory)
+        let oversizedEdit = String(
+            repeating: "x",
+            count: ContextTextPolicy.editSelectionMaximumUTF8Bytes + 1
+        )
+        let oversizedContext = String(
+            repeating: "y",
+            count: ContextTextPolicy.contextSelectionMaximumUTF8Bytes + 1
+        )
+
+        XCTAssertThrowsError(try store.append(
+            PipelineHistoryItem(
+                intent: .commandManual,
+                selectedText: oversizedEdit,
+                timestamp: Date(),
+                rawTranscript: "rewrite",
+                postProcessedTranscript: "result",
+                postProcessingPrompt: nil,
+                contextSummary: "",
+                contextScreenshotDataURL: nil,
+                contextScreenshotStatus: "none",
+                postProcessingStatus: "complete",
+                debugStatus: "",
+                customVocabulary: ""
+            ),
+            maxCount: 10
+        ))
+        XCTAssertThrowsError(try store.append(
+            PipelineHistoryItem(
+                capturedSelection: oversizedContext,
+                timestamp: Date(),
+                rawTranscript: "hello",
+                postProcessedTranscript: "Hello.",
+                postProcessingPrompt: nil,
+                contextSummary: "",
+                contextScreenshotDataURL: nil,
+                contextScreenshotStatus: "none",
+                postProcessingStatus: "complete",
+                debugStatus: "",
+                customVocabulary: ""
+            ),
+            maxCount: 10
+        ))
         XCTAssertTrue(store.loadAllHistory().isEmpty)
     }
 

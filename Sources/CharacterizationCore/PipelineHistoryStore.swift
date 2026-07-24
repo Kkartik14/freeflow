@@ -1,6 +1,20 @@
 import Foundation
 @preconcurrency import CoreData
 
+enum PipelineHistoryStoreError: LocalizedError {
+    case selectedTextTooLarge
+    case capturedSelectionTooLarge
+
+    var errorDescription: String? {
+        switch self {
+        case .selectedTextTooLarge:
+            return "Edit Mode selected text exceeds the history size limit."
+        case .capturedSelectionTooLarge:
+            return "Captured context selection exceeds the history size limit."
+        }
+    }
+}
+
 final class PipelineHistoryStore {
     enum StorageLocation {
         case applicationSupport
@@ -97,12 +111,14 @@ final class PipelineHistoryStore {
 
     func append(_ item: PipelineHistoryItem, maxCount: Int) throws -> [String] {
         guard isStoreLoaded else { return [] }
+        try Self.validateSensitiveText(in: item)
         try insert(item)
         return try trim(to: maxCount)
     }
 
     func update(_ item: PipelineHistoryItem) throws {
         guard isStoreLoaded else { return }
+        try Self.validateSensitiveText(in: item)
 
         var thrownError: Error?
         container.viewContext.performAndWait {
@@ -238,6 +254,17 @@ final class PipelineHistoryStore {
             }
         }
         if let thrownError { throw thrownError }
+    }
+
+    private static func validateSensitiveText(in item: PipelineHistoryItem) throws {
+        if let selectedText = item.selectedText,
+           !ContextTextPolicy.isValidEditSelection(selectedText) {
+            throw PipelineHistoryStoreError.selectedTextTooLarge
+        }
+        if let capturedSelection = item.capturedSelection,
+           capturedSelection.utf8.count > ContextTextPolicy.contextSelectionMaximumUTF8Bytes {
+            throw PipelineHistoryStoreError.capturedSelectionTooLarge
+        }
     }
 
     private func saveContext() throws {

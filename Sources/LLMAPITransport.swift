@@ -1,5 +1,21 @@
 import Foundation
 
+private final class ProviderRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        let allowed = ProviderRedirectPolicy.allowsRedirect(
+            from: response.url ?? task.currentRequest?.url,
+            to: request.url
+        )
+        completionHandler(allowed ? request : nil)
+    }
+}
+
 enum LLMAPITransport {
     private static func makeEphemeralSession(timeout: TimeInterval) -> URLSession {
         let configuration = URLSessionConfiguration.ephemeral
@@ -11,7 +27,11 @@ enum LLMAPITransport {
         // global timeout to every provider and operation.
         configuration.timeoutIntervalForRequest = timeout
         configuration.timeoutIntervalForResource = timeout
-        return URLSession(configuration: configuration)
+        return URLSession(
+            configuration: configuration,
+            delegate: ProviderRedirectDelegate(),
+            delegateQueue: nil
+        )
     }
 
     private static func timeout(for request: URLRequest) -> TimeInterval {
