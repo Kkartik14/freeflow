@@ -5,7 +5,6 @@ import AVFoundation
 import ServiceManagement
 import ApplicationServices
 import ScreenCaptureKit
-import Carbon
 import os.log
 private let recordingLog = OSLog(subsystem: "com.zachlatta.freeflow", category: "Recording")
 
@@ -60,76 +59,6 @@ enum AppBuild {
     static var isDevBundle: Bool {
         (Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String) == "FreeFlow Dev"
     }
-}
-
-private struct PreservedPasteboardEntry {
-    let type: NSPasteboard.PasteboardType
-    let value: Value
-
-    enum Value {
-        case string(String)
-        case propertyList(Any)
-        case data(Data)
-    }
-}
-
-private struct PreservedPasteboardItem {
-    let entries: [PreservedPasteboardEntry]
-
-    init(item: NSPasteboardItem) {
-        self.entries = item.types.compactMap { type in
-            if let string = item.string(forType: type) {
-                return PreservedPasteboardEntry(type: type, value: .string(string))
-            }
-            if let propertyList = item.propertyList(forType: type) {
-                return PreservedPasteboardEntry(type: type, value: .propertyList(propertyList))
-            }
-            if let data = item.data(forType: type) {
-                return PreservedPasteboardEntry(type: type, value: .data(data))
-            }
-            return nil
-        }
-    }
-
-    func makePasteboardItem() -> NSPasteboardItem {
-        let item = NSPasteboardItem()
-        for entry in entries {
-            switch entry.value {
-            case .string(let string):
-                item.setString(string, forType: entry.type)
-            case .propertyList(let propertyList):
-                item.setPropertyList(propertyList, forType: entry.type)
-            case .data(let data):
-                item.setData(data, forType: entry.type)
-            }
-        }
-        return item
-    }
-}
-
-private struct PreservedPasteboardSnapshot {
-    let items: [PreservedPasteboardItem]
-
-    init(pasteboard: NSPasteboard) {
-        self.items = (pasteboard.pasteboardItems ?? []).map(PreservedPasteboardItem.init)
-    }
-
-    func restore(to pasteboard: NSPasteboard) {
-        pasteboard.clearContents()
-        guard !items.isEmpty else { return }
-        _ = pasteboard.writeObjects(items.map { $0.makePasteboardItem() })
-    }
-}
-
-private struct PendingClipboardRestore: @unchecked Sendable {
-    let snapshot: PreservedPasteboardSnapshot
-    let expectedChangeCount: Int
-    let writtenTranscript: String
-}
-
-private struct ScheduledClipboardRestore: @unchecked Sendable {
-    let generation: DeliveryGeneration
-    let restore: PendingClipboardRestore
 }
 
 private struct TranscriptCommandParsingResult {
@@ -241,7 +170,6 @@ final class AppState: ObservableObject, @unchecked Sendable {
     private let dictationAudioInterruptionEnabledStorageKey = "dictation_audio_interruption_enabled"
     private let pasteAfterShortcutReleaseDelay: TimeInterval = 0.03
     private let pressEnterAfterPasteDelay: TimeInterval = 0.08
-    private let clipboardRestoreDelay: TimeInterval = 1.0
     let maxPipelineHistoryCount = 20
     static let defaultContextScreenshotMaxDimension = Int(AppContextService.defaultScreenshotMaxDimension)
     static let contextScreenshotDimensionOptions = [1024, 768, 640, 512]
@@ -631,7 +559,6 @@ final class AppState: ObservableObject, @unchecked Sendable {
     private var activeDeliveryTarget: DeliveryTarget?
     private var activeSelectionSnapshot: AppSelectionSnapshot?
     private var deliveryGenerationGate = DeliveryGenerationGate()
-    private var scheduledClipboardRestore: ScheduledClipboardRestore?
     private var pendingSelectionSnapshot: AppSelectionSnapshot?
     private var pendingManualCommandInvocation = false
     private var pendingShortcutStartTask: Task<Void, Never>?
@@ -1865,10 +1792,9 @@ final class AppState: ObservableObject, @unchecked Sendable {
         return false
     }
 
-    /// Copies the last transcript to the pasteboard and pastes it into the
-    /// focused app — Wispr Flow style. Reuses the dictation paste pipeline so
-    /// preserveClipboard is honored and the synthetic Cmd+V waits for the
-    /// trigger shortcut to be fully released.
+    /// Delivers the last transcript to the exact focused accessibility element.
+    /// If targeted insertion is unavailable, the transcript remains copied for
+    /// an explicit manual paste instead of posting a global keyboard event.
     func copyLastTranscriptToPasteboard() {
         guard !lastTranscript.isEmpty else { return }
         deliverTranscript(
@@ -2175,7 +2101,6 @@ final class AppState: ObservableObject, @unchecked Sendable {
         releaseActiveDeliveryTarget()
         activeDeliveryTarget = selectionSnapshot.deliveryTarget
         activeSelectionSnapshot = selectionSnapshot
-        finishScheduledClipboardRestore()
         deliveryGenerationGate.invalidateAll()
         overlayManager.setRecordingTriggerMode(triggerMode, animated: false)
         return true
@@ -3467,63 +3392,11 @@ final class AppState: ObservableObject, @unchecked Sendable {
         NotificationCenter.default.post(name: .showSettings, object: nil)
     }
 
-    private func pasteAtCursor() {
-        let source = CGEventSource(stateID: .hidSystemState)
-        let vKeyCode = keyCodeForCharacter("v") ?? 9
-
-        let keyDown = CGEvent(keyboardEventSource: source, virtualKey: vKeyCode, keyDown: true)
-        keyDown?.flags = .maskCommand
-        keyDown?.post(tap: .cgSessionEventTap)
-
-        let keyUp = CGEvent(keyboardEventSource: source, virtualKey: vKeyCode, keyDown: false)
-        keyUp?.flags = .maskCommand
-        keyUp?.post(tap: .cgSessionEventTap)
-    }
-
-    private func keyCodeForCharacter(_ character: String) -> CGKeyCode? {
-        guard let char = character.lowercased().utf16.first else { return nil }
-        let source = TISCopyCurrentKeyboardInputSource().takeRetainedValue()
-        guard let layoutDataRef = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else {
-            return nil
-        }
-        let layoutData = unsafeBitCast(layoutDataRef, to: CFData.self) as Data
-        return layoutData.withUnsafeBytes { (ptr: UnsafeRawBufferPointer) -> CGKeyCode? in
-            guard let layout = ptr.baseAddress?.assumingMemoryBound(to: UCKeyboardLayout.self) else {
-                return nil
-            }
-            for keyCode in UInt16(0)..<UInt16(128) {
-                var chars = [UniChar](repeating: 0, count: 4)
-                var charCount = 0
-                var deadKeyState: UInt32 = 0
-                let status = UCKeyTranslate(
-                    layout, keyCode, UInt16(kUCKeyActionDisplay), 0,
-                    UInt32(LMGetKbdType()), OptionBits(kUCKeyTranslateNoDeadKeysBit),
-                    &deadKeyState, 4, &charCount, &chars
-                )
-                if status == noErr, charCount > 0, chars[0] == char {
-                    return CGKeyCode(keyCode)
-                }
-            }
-            return nil
-        }
-    }
-
-    private func pressEnter() {
-        let source = CGEventSource(stateID: .hidSystemState)
-
-        let keyDown = CGEvent(keyboardEventSource: source, virtualKey: 36, keyDown: true)
-        keyDown?.post(tap: .cgSessionEventTap)
-
-        let keyUp = CGEvent(keyboardEventSource: source, virtualKey: 36, keyDown: false)
-        keyUp?.post(tap: .cgSessionEventTap)
-    }
-
     private func deliverTranscript(
         _ transcript: String,
         expectedTarget: DeliveryTarget?,
         shouldPressEnter: Bool
     ) {
-        finishScheduledClipboardRestore()
         let generation = deliveryGenerationGate.begin()
         performAfterShortcutReleased { [weak self] in
             guard let self else { return }
@@ -3531,45 +3404,42 @@ final class AppState: ObservableObject, @unchecked Sendable {
                 self.contextService.releaseDeliveryTarget(expectedTarget)
                 return
             }
-            let currentTarget = self.contextService.revalidatedDeliveryTarget(matching: expectedTarget)
-            guard DeliveryPolicy.decision(expected: expectedTarget, current: currentTarget) == .deliver else {
-                _ = self.writeTranscriptToPasteboard(transcript, preserveOriginal: false)
+            let textToInsert = self.transcriptForInsertion(transcript)
+            guard self.contextService.insertTextAtSelection(
+                textToInsert,
+                matching: expectedTarget
+            ) else {
+                self.writeTranscriptToPasteboard(transcript)
                 self.contextService.releaseDeliveryTarget(expectedTarget)
                 self.deliveryGenerationGate.invalidate(generation)
-                self.statusText = "Focus changed — copied; paste manually"
-                self.debugStatusMessage = "Synthetic paste blocked because the focused target changed"
+                self.statusText = "Copied — paste manually"
+                self.debugStatusMessage = "Targeted text insertion was unavailable or focus changed"
                 self.scheduleReadyStatusReset(
                     after: 4,
-                    matching: ["Focus changed — copied; paste manually"]
+                    matching: ["Copied — paste manually"]
                 )
                 return
             }
 
-            let pendingClipboardRestore = self.writeTranscriptToPasteboard(transcript)
-            if let pendingClipboardRestore {
-                self.scheduledClipboardRestore = ScheduledClipboardRestore(
-                    generation: generation,
-                    restore: pendingClipboardRestore
-                )
+            if !self.preserveClipboard || self.keepDictationInClipboardHistory {
+                self.writeTranscriptToPasteboard(transcript)
             }
-            self.pasteAtCursor()
             if shouldPressEnter {
-                self.pressEnterAfterPaste(
+                self.performConfirmAfterInsertion(
                     expectedTarget: expectedTarget,
                     generation: generation
                 ) {
                     self.contextService.releaseDeliveryTarget(expectedTarget)
-                    self.restoreClipboardIfNeeded(pendingClipboardRestore, generation: generation)
+                    self.deliveryGenerationGate.invalidate(generation)
                 }
             } else {
                 self.contextService.releaseDeliveryTarget(expectedTarget)
-                self.restoreClipboardIfNeeded(pendingClipboardRestore, generation: generation)
+                self.deliveryGenerationGate.invalidate(generation)
             }
         }
     }
 
     private func deliverEnterOnly(expectedTarget: DeliveryTarget?) {
-        finishScheduledClipboardRestore()
         let generation = deliveryGenerationGate.begin()
         performAfterShortcutReleased { [weak self] in
             guard let self else { return }
@@ -3577,19 +3447,17 @@ final class AppState: ObservableObject, @unchecked Sendable {
                 self.contextService.releaseDeliveryTarget(expectedTarget)
                 return
             }
-            let currentTarget = self.contextService.revalidatedDeliveryTarget(matching: expectedTarget)
-            guard DeliveryPolicy.decision(expected: expectedTarget, current: currentTarget) == .deliver else {
+            guard self.contextService.performConfirmAction(matching: expectedTarget) else {
                 self.contextService.releaseDeliveryTarget(expectedTarget)
                 self.deliveryGenerationGate.invalidate(generation)
                 self.statusText = "Focus changed — Enter not pressed"
-                self.debugStatusMessage = "Synthetic Enter blocked because the focused target changed"
+                self.debugStatusMessage = "Targeted confirm was unavailable or focus changed"
                 self.scheduleReadyStatusReset(
                     after: 4,
                     matching: ["Focus changed — Enter not pressed"]
                 )
                 return
             }
-            self.pressEnter()
             self.contextService.releaseDeliveryTarget(expectedTarget)
             self.deliveryGenerationGate.invalidate(generation)
         }
@@ -3601,27 +3469,14 @@ final class AppState: ObservableObject, @unchecked Sendable {
         activeSelectionSnapshot = nil
     }
 
-    /// Writes the final transcript to the system pasteboard.
-    /// Also handles appending necessary trailing spaces, declaring transient
-    /// types for clipboard managers, and saving the clipboard state for later restoration.
-    /// - Parameter transcript: The text to be pasted.
-    /// - Returns: A `PendingClipboardRestore` object if clipboard preservation is enabled, otherwise nil.
-    private func writeTranscriptToPasteboard(
-        _ transcript: String,
-        preserveOriginal: Bool? = nil
-    ) -> PendingClipboardRestore? {
+    /// Copies the final transcript to the system pasteboard when manual delivery
+    /// is required or the user explicitly chose to retain it there.
+    private func writeTranscriptToPasteboard(_ transcript: String) {
         let pasteboard = NSPasteboard.general
-        let shouldPreserveOriginal = preserveOriginal ?? preserveClipboard
-        let snapshot = shouldPreserveOriginal ? PreservedPasteboardSnapshot(pasteboard: pasteboard) : nil
 
         // Append a space when ending with sentence-ending punctuation so the
         // next dictation does not jam against the prior period.
-        let textToWrite: String
-        if let last = transcript.last, ".!?".contains(last) {
-            textToWrite = transcript + " "
-        } else {
-            textToWrite = transcript
-        }
+        let textToWrite = transcriptForInsertion(transcript)
 
         if keepDictationInClipboardHistory {
             // Plain write so clipboard managers record the dictation in history.
@@ -3657,56 +3512,11 @@ final class AppState: ObservableObject, @unchecked Sendable {
             pasteboard.setString("", forType: legacyTransientType)
         }
 
-        guard let snapshot else { return nil }
-        return PendingClipboardRestore(
-            snapshot: snapshot,
-            expectedChangeCount: pasteboard.changeCount,
-            writtenTranscript: textToWrite
-        )
     }
 
-    private func restoreClipboardIfNeeded(
-        _ pendingRestore: PendingClipboardRestore?,
-        generation: DeliveryGeneration? = nil
-    ) {
-        guard let pendingRestore else {
-            if let generation {
-                deliveryGenerationGate.invalidate(generation)
-            }
-            return
-        }
-
-        // Some apps consume Cmd-V asynchronously, so restoring too quickly can paste
-        // the pre-dictation clipboard instead of the transcript.
-        DispatchQueue.main.asyncAfter(deadline: .now() + clipboardRestoreDelay) { [weak self] in
-            guard let self else { return }
-            guard let generation,
-                  self.deliveryGenerationGate.accepts(generation),
-                  self.scheduledClipboardRestore?.generation == generation else {
-                return
-            }
-            self.scheduledClipboardRestore = nil
-            self.restoreClipboardSnapshotIfUnchanged(pendingRestore)
-            self.deliveryGenerationGate.invalidate(generation)
-        }
-    }
-
-    private func finishScheduledClipboardRestore() {
-        guard let scheduledClipboardRestore else { return }
-        self.scheduledClipboardRestore = nil
-        restoreClipboardSnapshotIfUnchanged(scheduledClipboardRestore.restore)
-        deliveryGenerationGate.invalidate(scheduledClipboardRestore.generation)
-    }
-
-    private func restoreClipboardSnapshotIfUnchanged(_ pendingRestore: PendingClipboardRestore) {
-        let pasteboard = NSPasteboard.general
-        // Background clipboard synchronization can bump changeCount. Restore only
-        // when the pasteboard is unchanged or still contains our exact transcript.
-        let clipboardStillHoldsTranscript =
-            pasteboard.string(forType: .string) == pendingRestore.writtenTranscript
-        guard pasteboard.changeCount == pendingRestore.expectedChangeCount
-            || clipboardStillHoldsTranscript else { return }
-        pendingRestore.snapshot.restore(to: pasteboard)
+    private func transcriptForInsertion(_ transcript: String) -> String {
+        guard let last = transcript.last, ".!?".contains(last) else { return transcript }
+        return transcript + " "
     }
 
     private func performAfterShortcutReleased(
@@ -3726,7 +3536,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
         }
     }
 
-    private func pressEnterAfterPaste(
+    private func performConfirmAfterInsertion(
         expectedTarget: DeliveryTarget?,
         generation: DeliveryGeneration,
         completion: (@Sendable () -> Void)? = nil
@@ -3737,12 +3547,9 @@ final class AppState: ObservableObject, @unchecked Sendable {
                 completion?()
                 return
             }
-            let currentTarget = self.contextService.revalidatedDeliveryTarget(matching: expectedTarget)
-            if DeliveryPolicy.decision(expected: expectedTarget, current: currentTarget) == .deliver {
-                self.pressEnter()
-            } else {
+            if !self.contextService.performConfirmAction(matching: expectedTarget) {
                 self.statusText = "Focus changed — Enter not pressed"
-                self.debugStatusMessage = "Synthetic Enter blocked because the focused target changed"
+                self.debugStatusMessage = "Targeted confirm was unavailable or focus changed"
             }
             completion?()
         }

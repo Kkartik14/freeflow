@@ -201,13 +201,28 @@ struct ProviderEndpoint: Equatable, Sendable {
                 continue
             }
             guard index + 2 < scalars.count,
-                  scalars[index + 1].properties.isHexDigit,
-                  scalars[index + 2].properties.isHexDigit else {
+                  isASCIIHexDigit(scalars[index + 1]),
+                  isASCIIHexDigit(scalars[index + 2]) else {
                 return false
             }
             index += 3
         }
         return true
+    }
+
+    private static func isASCIIHexDigit(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        case 48...57, 65...70, 97...102:
+            return true
+        default:
+            return false
+        }
+    }
+}
+
+enum ProviderValidationCommitPolicy {
+    static func canCommit(_ rawValue: String, currentMode: ProviderEndpointMode) -> Bool {
+        (try? ProviderEndpoint.parse(rawValue, mode: currentMode)) != nil
     }
 }
 
@@ -236,12 +251,19 @@ enum ProviderRedirectPolicy {
     static func allowsRedirect(from source: URL?, to destination: URL?) -> Bool {
         guard let source,
               let destination,
-              let sourceComponents = URLComponents(url: source, resolvingAgainstBaseURL: false),
-              let destinationComponents = URLComponents(url: destination, resolvingAgainstBaseURL: false),
+              let normalizedSource = normalizedHTTPURL(source),
+              let normalizedDestination = normalizedHTTPURL(destination),
+              let sourceComponents = URLComponents(url: normalizedSource, resolvingAgainstBaseURL: false),
+              let destinationComponents = URLComponents(url: normalizedDestination, resolvingAgainstBaseURL: false),
               let sourceScheme = sourceComponents.scheme?.lowercased(),
               let destinationScheme = destinationComponents.scheme?.lowercased(),
               let sourceHost = sourceComponents.host?.lowercased(),
               let destinationHost = destinationComponents.host?.lowercased() else {
+            return false
+        }
+        let mode: ProviderEndpointMode = sourceScheme == "http" ? .localDevelopment : .production
+        guard (try? ProviderEndpoint.parse(normalizedSource.absoluteString, mode: mode)) != nil,
+              (try? ProviderEndpoint.parse(normalizedDestination.absoluteString, mode: mode)) != nil else {
             return false
         }
         guard sourceScheme == destinationScheme,
@@ -253,10 +275,25 @@ enum ProviderRedirectPolicy {
             return true
         }
         guard sourceScheme == "http" else { return false }
-        return (try? ProviderEndpoint.parse(
-            destination.absoluteString,
-            mode: .localDevelopment
-        )) != nil
+        return true
+    }
+
+    private static func normalizedHTTPURL(_ url: URL) -> URL? {
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let scheme = components.scheme?.lowercased() else {
+            return nil
+        }
+        switch scheme {
+        case "https", "http":
+            break
+        case "wss":
+            components.scheme = "https"
+        case "ws":
+            components.scheme = "http"
+        default:
+            return nil
+        }
+        return components.url
     }
 
     private static func effectivePort(for components: URLComponents) -> Int? {

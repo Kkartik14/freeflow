@@ -46,8 +46,13 @@ Return only two sentences, no labels, no markdown, no extra commentary.
     private let maxScreenshotDataURILength = 500_000
     private let screenshotCompressionPrimary = 0.5
     private let screenshotMaxDimension: CGFloat
+    private struct RetainedDeliveryElements {
+        let focusedElement: AXUIElement
+        let focusedWindow: AXUIElement
+        let windowIdentifier: CGWindowID?
+    }
     private let deliveryIdentityLock = NSLock()
-    private var deliveryElements: [UUID: AXUIElement] = [:]
+    private var deliveryElements: [UUID: RetainedDeliveryElements] = [:]
     private var deliveryIdentityOrder: [UUID] = []
     private let maximumRetainedDeliveryIdentities = 16
     private var contextRequestTimeoutSeconds: TimeInterval {
@@ -93,16 +98,35 @@ Return only two sentences, no labels, no markdown, no extra commentary.
         }
 
         let appElement = AXUIElementCreateApplication(frontmostApp.processIdentifier)
-        let windowTitle = focusedWindowTitle(from: appElement) ?? frontmostApp.localizedName
+        guard let focusedElement = accessibilityElement(
+            from: appElement,
+            attribute: kAXFocusedUIElementAttribute as CFString
+        ), let focusedWindow = accessibilityElement(
+            from: appElement,
+            attribute: kAXFocusedWindowAttribute as CFString
+        ) else {
+            return AppSelectionSnapshot(
+                appName: frontmostApp.localizedName,
+                bundleIdentifier: frontmostApp.bundleIdentifier,
+                windowTitle: frontmostApp.localizedName,
+                selectedText: nil,
+                deliveryTarget: nil
+            )
+        }
+        let windowTitle = focusedWindowTitle(from: focusedWindow) ?? frontmostApp.localizedName
         return AppSelectionSnapshot(
             appName: frontmostApp.localizedName,
             bundleIdentifier: frontmostApp.bundleIdentifier,
             windowTitle: windowTitle,
-            selectedText: rawSelectedText(from: appElement),
+            selectedText: accessibilityRawString(
+                from: focusedElement,
+                attribute: kAXSelectedTextAttribute as CFString
+            ),
             deliveryTarget: deliveryTarget(
                 for: frontmostApp,
-                appElement: appElement,
-                windowTitle: windowTitle
+                windowTitle: windowTitle,
+                focusedElement: focusedElement,
+                focusedWindow: focusedWindow
             )
         )
     }
@@ -110,10 +134,18 @@ Return only two sentences, no labels, no markdown, no extra commentary.
     func collectDeliveryTarget() -> DeliveryTarget? {
         guard let frontmostApp = NSWorkspace.shared.frontmostApplication else { return nil }
         let appElement = AXUIElementCreateApplication(frontmostApp.processIdentifier)
+        guard let focusedElement = accessibilityElement(
+            from: appElement,
+            attribute: kAXFocusedUIElementAttribute as CFString
+        ), let focusedWindow = accessibilityElement(
+            from: appElement,
+            attribute: kAXFocusedWindowAttribute as CFString
+        ) else { return nil }
         return deliveryTarget(
             for: frontmostApp,
-            appElement: appElement,
-            windowTitle: focusedWindowTitle(from: appElement)
+            windowTitle: focusedWindowTitle(from: focusedWindow),
+            focusedElement: focusedElement,
+            focusedWindow: focusedWindow
         )
     }
 
@@ -123,24 +155,65 @@ Return only two sentences, no labels, no markdown, no extra commentary.
               frontmostApp.processIdentifier == expected.processIdentifier else {
             return nil
         }
-        let expectedElement = retainedDeliveryElement(for: expected.focusIdentity)
+        let expectedElements = retainedDeliveryElements(for: expected.focusIdentity)
         let appElement = AXUIElementCreateApplication(frontmostApp.processIdentifier)
-        guard let expectedElement,
+        guard let expectedElements,
               let currentElement = accessibilityElement(
                 from: appElement,
                 attribute: kAXFocusedUIElementAttribute as CFString
               ),
-              CFEqual(expectedElement, currentElement) else {
+              let currentWindow = accessibilityElement(
+                from: appElement,
+                attribute: kAXFocusedWindowAttribute as CFString
+              ),
+              CFEqual(expectedElements.focusedElement, currentElement),
+              CFEqual(expectedElements.focusedWindow, currentWindow) else {
             return nil
         }
         return deliveryTarget(
             for: frontmostApp,
-            appElement: appElement,
-            windowTitle: focusedWindowTitle(from: appElement),
+            windowTitle: focusedWindowTitle(from: currentWindow),
             focusedElement: currentElement,
+            focusedWindow: currentWindow,
             focusIdentity: expected.focusIdentity,
             retainIdentity: false
         )
+    }
+
+    func insertTextAtSelection(_ text: String, matching expected: DeliveryTarget?) -> Bool {
+        guard let expected,
+              let current = revalidatedDeliveryTarget(matching: expected),
+              DeliveryPolicy.decision(expected: expected, current: current) == .deliver,
+              let focusedElement = retainedDeliveryElements(for: expected.focusIdentity)?.focusedElement else {
+            return false
+        }
+        var isSettable = DarwinBoolean(false)
+        guard AXUIElementIsAttributeSettable(
+            focusedElement,
+            kAXSelectedTextAttribute as CFString,
+            &isSettable
+        ) == .success,
+        isSettable.boolValue else {
+            return false
+        }
+        return AXUIElementSetAttributeValue(
+            focusedElement,
+            kAXSelectedTextAttribute as CFString,
+            text as CFTypeRef
+        ) == .success
+    }
+
+    func performConfirmAction(matching expected: DeliveryTarget?) -> Bool {
+        guard let expected,
+              let current = revalidatedDeliveryTarget(matching: expected),
+              DeliveryPolicy.decision(expected: expected, current: current) == .deliver,
+              let focusedElement = retainedDeliveryElements(for: expected.focusIdentity)?.focusedElement else {
+            return false
+        }
+        return AXUIElementPerformAction(
+            focusedElement,
+            kAXConfirmAction as CFString
+        ) == .success
     }
 
     func releaseDeliveryTarget(_ target: DeliveryTarget?) {
@@ -165,7 +238,8 @@ Return only two sentences, no labels, no markdown, no extra commentary.
               DeliveryPolicy.decision(
                 expected: deliveryTarget,
                 current: currentDeliveryTarget
-              ) == .deliver else {
+              ) == .deliver,
+              let retainedElements = retainedDeliveryElements(for: deliveryTarget.focusIdentity) else {
             return AppContext(
                 appName: selectionSnapshot.appName,
                 bundleIdentifier: selectionSnapshot.bundleIdentifier,
@@ -182,17 +256,34 @@ Return only two sentences, no labels, no markdown, no extra commentary.
 
         let appName = selectionSnapshot.appName
         let bundleIdentifier = selectionSnapshot.bundleIdentifier
-        let appElement = AXUIElementCreateApplication(deliveryTarget.processIdentifier)
-
         let windowTitle = selectionSnapshot.windowTitle
         let selectedText = selectionSnapshot.selectedText.map {
             ContextTextPolicy.contextSelection($0).text
         }
         let screenshot = captureActiveWindowScreenshot(
             processIdentifier: deliveryTarget.processIdentifier,
-            appElement: appElement,
+            windowIdentifier: retainedElements.windowIdentifier,
+            focusedWindow: retainedElements.focusedWindow,
             focusedWindowTitle: windowTitle
         )
+        guard let postCaptureTarget = revalidatedDeliveryTarget(matching: deliveryTarget),
+              DeliveryPolicy.decision(
+                expected: deliveryTarget,
+                current: postCaptureTarget
+              ) == .deliver else {
+            return AppContext(
+                appName: appName,
+                bundleIdentifier: bundleIdentifier,
+                windowTitle: windowTitle,
+                selectedText: nil,
+                currentActivity: "App context capture was discarded because the focused destination changed.",
+                contextSystemPrompt: contextSystemPrompt,
+                contextPrompt: nil,
+                screenshotDataURL: nil,
+                screenshotMimeType: nil,
+                screenshotError: "Focus changed during context capture; captured data was discarded."
+            )
+        }
         let currentActivity: String
         let contextPrompt: String?
         if !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -399,39 +490,12 @@ Selected text: \(selectedText ?? "None")
         return "Could not reliably infer a two-sentence summary for \(activeApp) from the visible metadata."
     }
 
-    private func focusedWindowTitle(from appElement: AXUIElement) -> String? {
-        guard let focusedWindow = accessibilityElement(from: appElement, attribute: kAXFocusedWindowAttribute as CFString) else {
-            return nil
-        }
-
-        if let windowTitle = accessibilityString(from: focusedWindow, attribute: kAXTitleAttribute as CFString) {
+    private func focusedWindowTitle(from focusedWindow: AXUIElement) -> String? {
+        if let windowTitle = accessibilityString(
+            from: focusedWindow,
+            attribute: kAXTitleAttribute as CFString
+        ) {
             return trimmedText(windowTitle)
-        }
-
-        return nil
-    }
-
-    private func selectedText(from appElement: AXUIElement) -> String? {
-        if let focusedElement = accessibilityElement(from: appElement, attribute: kAXFocusedUIElementAttribute as CFString),
-           let selectedText = accessibilityString(from: focusedElement, attribute: kAXSelectedTextAttribute as CFString) {
-            return trimmedText(selectedText)
-        }
-
-        if let selectedText = accessibilityString(from: appElement, attribute: kAXSelectedTextAttribute as CFString) {
-            return trimmedText(selectedText)
-        }
-
-        return nil
-    }
-
-    private func rawSelectedText(from appElement: AXUIElement) -> String? {
-        if let focusedElement = accessibilityElement(from: appElement, attribute: kAXFocusedUIElementAttribute as CFString),
-           let selectedText = accessibilityRawString(from: focusedElement, attribute: kAXSelectedTextAttribute as CFString) {
-            return selectedText
-        }
-
-        if let selectedText = accessibilityRawString(from: appElement, attribute: kAXSelectedTextAttribute as CFString) {
-            return selectedText
         }
 
         return nil
@@ -439,18 +503,14 @@ Selected text: \(selectedText ?? "None")
 
     private func deliveryTarget(
         for app: NSRunningApplication,
-        appElement: AXUIElement,
         windowTitle: String?,
-        focusedElement suppliedFocusedElement: AXUIElement? = nil,
+        focusedElement: AXUIElement,
+        focusedWindow: AXUIElement,
         focusIdentity suppliedFocusIdentity: UUID? = nil,
         retainIdentity: Bool = true
     ) -> DeliveryTarget? {
         guard let bundleIdentifier = trimmedText(app.bundleIdentifier),
               let windowTitle = trimmedText(windowTitle),
-              let focusedElement = suppliedFocusedElement ?? accessibilityElement(
-                from: appElement,
-                attribute: kAXFocusedUIElementAttribute as CFString
-              ),
               let role = accessibilityString(
                 from: focusedElement,
                 attribute: kAXRoleAttribute as CFString
@@ -483,7 +543,16 @@ Selected text: \(selectedText ?? "None")
 
         let focusIdentity = suppliedFocusIdentity ?? UUID()
         if retainIdentity {
-            retainDeliveryElement(focusedElement, identity: focusIdentity)
+            retainDeliveryElements(
+                focusedElement: focusedElement,
+                focusedWindow: focusedWindow,
+                windowIdentifier: matchingWindowIdentifier(
+                    processIdentifier: app.processIdentifier,
+                    focusedWindow: focusedWindow,
+                    focusedWindowTitle: windowTitle
+                ),
+                identity: focusIdentity
+            )
         }
 
         return DeliveryTarget(
@@ -499,9 +568,18 @@ Selected text: \(selectedText ?? "None")
         )
     }
 
-    private func retainDeliveryElement(_ element: AXUIElement, identity: UUID) {
+    private func retainDeliveryElements(
+        focusedElement: AXUIElement,
+        focusedWindow: AXUIElement,
+        windowIdentifier: CGWindowID?,
+        identity: UUID
+    ) {
         deliveryIdentityLock.lock()
-        deliveryElements[identity] = element
+        deliveryElements[identity] = RetainedDeliveryElements(
+            focusedElement: focusedElement,
+            focusedWindow: focusedWindow,
+            windowIdentifier: windowIdentifier
+        )
         deliveryIdentityOrder.append(identity)
         while deliveryIdentityOrder.count > maximumRetainedDeliveryIdentities {
             let expiredIdentity = deliveryIdentityOrder.removeFirst()
@@ -510,11 +588,11 @@ Selected text: \(selectedText ?? "None")
         deliveryIdentityLock.unlock()
     }
 
-    private func retainedDeliveryElement(for identity: UUID) -> AXUIElement? {
+    private func retainedDeliveryElements(for identity: UUID) -> RetainedDeliveryElements? {
         deliveryIdentityLock.lock()
-        let element = deliveryElements[identity]
+        let elements = deliveryElements[identity]
         deliveryIdentityLock.unlock()
-        return element
+        return elements
     }
 
     private func accessibilityElement(from element: AXUIElement, attribute: CFString) -> AXUIElement? {
@@ -574,7 +652,8 @@ Selected text: \(selectedText ?? "None")
 
     private func captureActiveWindowScreenshot(
         processIdentifier: pid_t,
-        appElement: AXUIElement,
+        windowIdentifier: CGWindowID?,
+        focusedWindow: AXUIElement,
         focusedWindowTitle: String?
     ) -> (dataURL: String?, mimeType: String?, error: String?) {
         if !CGPreflightScreenCaptureAccess() {
@@ -585,72 +664,26 @@ Selected text: \(selectedText ?? "None")
             )
         }
 
-        let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
-            as? [[String: Any]]
-
-        guard let windows else {
-            return (nil, nil, "Unable to read window list")
-        }
-
-        let ownerPIDKey = kCGWindowOwnerPID as String
-        let layerKey = kCGWindowLayer as String
-        let onScreenKey = kCGWindowIsOnscreen as String
-        let windowIDKey = kCGWindowNumber as String
-        let boundsKey = kCGWindowBounds as String
-        let nameKey = kCGWindowName as String
-
-        struct CandidateWindow {
-            let id: CGWindowID
-            let layer: Int
-            let bounds: CGRect?
-            let name: String?
-        }
-
-        let candidateWindows = windows.compactMap { windowInfo -> CandidateWindow? in
-            guard let ownerPID = windowInfo[ownerPIDKey] as? Int,
-                  ownerPID == processIdentifier else {
-                return nil
-            }
-            guard let isOnScreen = windowInfo[onScreenKey] as? Bool, isOnScreen else { return nil }
-            guard let windowIDValue = windowInfo[windowIDKey] as? Int else { return nil }
-            let layer = (windowInfo[layerKey] as? Int) ?? 0
-            let bounds = boundsRect(windowInfo[boundsKey])
-            let name = trimmedText(windowInfo[nameKey] as? String)
-
-            return CandidateWindow(
-                id: CGWindowID(windowIDValue),
-                layer: layer,
-                bounds: bounds,
-                name: name
+        guard let windowIdentifier,
+              matchingWindowIdentifier(
+                processIdentifier: processIdentifier,
+                focusedWindow: focusedWindow,
+                focusedWindowTitle: focusedWindowTitle
+              ) == windowIdentifier else {
+            return (
+                nil,
+                nil,
+                "The activation-time window could not be revalidated; broader screen capture is disabled."
             )
         }
-
-        if let focusedWindowBounds = focusedWindowBounds(from: appElement), !focusedWindowBounds.isNull {
-            if let activeWindow = candidateWindows
-                .compactMap({ candidate -> (CandidateWindow, CGFloat)? in
-                    guard candidate.layer == 0,
-                          let candidateBounds = candidate.bounds else { return nil }
-                    let overlap = intersectionOverUnion(candidateBounds, focusedWindowBounds)
-                    guard overlap >= 0.85 else { return nil }
-                    if let candidateName = candidate.name,
-                       let focusedWindowTitle,
-                       candidateName.caseInsensitiveCompare(focusedWindowTitle) != .orderedSame {
-                        return nil
-                    }
-                    return (candidate, overlap)
-                })
-                .sorted(by: { $0.1 > $1.1 })
-                    .first?.0 {
-                if let dataURL = captureWindowImage(
-                    windowID: activeWindow.id,
-                    fileType: .jpeg,
-                    mimeType: "image/jpeg",
-                    compression: screenshotCompressionPrimary,
-                    maxDimension: screenshotMaxDimension
-                ) {
-                    return (dataURL, "image/jpeg", nil)
-                }
-            }
+        if let dataURL = captureWindowImage(
+            windowID: windowIdentifier,
+            fileType: .jpeg,
+            mimeType: "image/jpeg",
+            compression: screenshotCompressionPrimary,
+            maxDimension: screenshotMaxDimension
+        ) {
+            return (dataURL, "image/jpeg", nil)
         }
 
         return (
@@ -658,6 +691,47 @@ Selected text: \(selectedText ?? "None")
             nil,
             "Could not capture the active application window; broader screen capture is disabled."
         )
+    }
+
+    private func matchingWindowIdentifier(
+        processIdentifier: pid_t,
+        focusedWindow: AXUIElement,
+        focusedWindowTitle: String?
+    ) -> CGWindowID? {
+        guard let focusedBounds = windowBounds(from: focusedWindow),
+              !focusedBounds.isNull,
+              let windows = CGWindowListCopyWindowInfo(
+                [.optionOnScreenOnly, .excludeDesktopElements],
+                kCGNullWindowID
+              ) as? [[String: Any]] else {
+            return nil
+        }
+        let matches: [(CGWindowID, CGFloat)] = windows.compactMap { windowInfo in
+            guard let ownerPID = windowInfo[kCGWindowOwnerPID as String] as? Int,
+                  ownerPID == processIdentifier,
+                  let isOnScreen = windowInfo[kCGWindowIsOnscreen as String] as? Bool,
+                  isOnScreen,
+                  (windowInfo[kCGWindowLayer as String] as? Int ?? 0) == 0,
+                  let windowID = windowInfo[kCGWindowNumber as String] as? Int,
+                  let candidateBounds = boundsRect(windowInfo[kCGWindowBounds as String]) else {
+                return nil
+            }
+            let overlap = intersectionOverUnion(candidateBounds, focusedBounds)
+            guard overlap >= 0.85 else { return nil }
+            if let candidateName = trimmedText(windowInfo[kCGWindowName as String] as? String),
+               let focusedWindowTitle,
+               candidateName.caseInsensitiveCompare(focusedWindowTitle) != .orderedSame {
+                return nil
+            }
+            return (CGWindowID(windowID), overlap)
+        }
+        .sorted { $0.1 > $1.1 }
+
+        guard let best = matches.first else { return nil }
+        if matches.count > 1, matches[1].1 == best.1 {
+            return nil
+        }
+        return best.0
     }
 
     private func intersectionOverUnion(_ lhs: CGRect, _ rhs: CGRect) -> CGFloat {
@@ -720,12 +794,8 @@ Selected text: \(selectedText ?? "None")
         return CGRect(x: x, y: y, width: width, height: height)
     }
 
-    private func focusedWindowBounds(from appElement: AXUIElement) -> CGRect? {
-        guard let focusedWindow = accessibilityElement(
-            from: appElement,
-            attribute: kAXFocusedWindowAttribute as CFString
-        ),
-              let point = accessibilityPoint(from: focusedWindow, attribute: kAXPositionAttribute as CFString),
+    private func windowBounds(from focusedWindow: AXUIElement) -> CGRect? {
+        guard let point = accessibilityPoint(from: focusedWindow, attribute: kAXPositionAttribute as CFString),
               let size = accessibilitySize(from: focusedWindow, attribute: kAXSizeAttribute as CFString) else {
             return nil
         }

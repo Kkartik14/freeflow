@@ -245,6 +245,7 @@ struct AppContextServiceTests {
         testDeprecatedGroqModelsAreNotPredefined()
         testQwenCleanupDisablesReasoning()
         testRealtimeEndpointProductionDelegation()
+        testProviderSessionsInstallRedirectPolicy()
         await testRealtimeServiceRejectsSecondWaiterAndWrongItem()
         await testRealtimeTimeoutClosesBeforeFallbackAndFencesLateEvents()
         await testRealtimeTaskCancellationNeverFallsBack()
@@ -252,6 +253,15 @@ struct AppContextServiceTests {
         await testRealtimeSendFailuresPropagate()
         await testRealtimeOutboundQueueIsOrderedAndBounded()
         print("AppContextServiceTests passed")
+    }
+
+    private static func testProviderSessionsInstallRedirectPolicy() {
+        let session = ProviderURLSessionFactory.makeEphemeralSession(timeout: 5)
+        defer { session.invalidateAndCancel() }
+        expect(
+            session.delegate is ProviderRedirectDelegate,
+            "Provider session was created without the redirect policy delegate"
+        )
     }
 
     private static func testQwenRawOutputIsSummarized() {

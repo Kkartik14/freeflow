@@ -472,6 +472,7 @@ struct SetupView: View {
                     }
                     .buttonStyle(.plain)
                     .padding(.top, 8)
+                    .disabled(isValidatingKey)
                 }
             }
             .frame(maxWidth: 440)
@@ -1153,6 +1154,13 @@ struct SetupView: View {
             await MainActor.run {
                 isValidatingKey = false
                 if valid {
+                    guard ProviderValidationCommitPolicy.canCommit(
+                        resolvedBaseURL,
+                        currentMode: appState.providerEndpointMode
+                    ) else {
+                        keyValidationError = "Provider settings changed during validation. Review the URL and try again."
+                        return
+                    }
                     appState.apiBaseURL = resolvedBaseURL
                     appState.apiKey = key
                     withAnimation {

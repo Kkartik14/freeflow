@@ -114,6 +114,7 @@ final class RealtimeTranscriptionService: @unchecked Sendable {
     private let socketFactory: @Sendable (URLRequest) -> RealtimeWebSocketTransport
     private let timeoutScheduler: RealtimeTimeoutScheduler
     private let maximumPendingSendBytes: Int
+    private let retainedSession: URLSession?
     private var task: RealtimeWebSocketTransport?
     private var receiveTask: Task<Void, Never>?
 
@@ -151,19 +152,33 @@ final class RealtimeTranscriptionService: @unchecked Sendable {
 
     init(
         config: Configuration,
-        session: URLSession = .shared,
+        session: URLSession? = nil,
         timeouts: RealtimeTranscriptionTimeouts? = nil,
         socketFactory: (@Sendable (URLRequest) -> RealtimeWebSocketTransport)? = nil,
         timeoutScheduler: RealtimeTimeoutScheduler = DispatchRealtimeTimeoutScheduler(),
         maximumPendingSendBytes: Int = 2 * 1_024 * 1_024
     ) {
         self.config = config
-        self.timeouts = timeouts ?? Self.timeoutPreferences()
-        self.socketFactory = socketFactory ?? { request in
-            session.webSocketTask(with: request)
+        let resolvedTimeouts = timeouts ?? Self.timeoutPreferences()
+        self.timeouts = resolvedTimeouts
+        if let socketFactory {
+            self.retainedSession = nil
+            self.socketFactory = socketFactory
+        } else {
+            let providerSession = session ?? ProviderURLSessionFactory.makeEphemeralSession(
+                timeout: resolvedTimeouts.overall
+            )
+            self.retainedSession = providerSession
+            self.socketFactory = { request in
+                providerSession.webSocketTask(with: request)
+            }
         }
         self.timeoutScheduler = timeoutScheduler
         self.maximumPendingSendBytes = max(1, maximumPendingSendBytes)
+    }
+
+    deinit {
+        retainedSession?.invalidateAndCancel()
     }
 
     // MARK: Lifecycle

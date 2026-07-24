@@ -347,6 +347,7 @@ final class ProviderEndpointTests: XCTestCase {
             "https://api.example.com:99999/v1",
             "https://api.example.com/%zz",
             "https://api.example.com/%",
+            "https://api.example.com/%ＦＦ",
             "file:///tmp/provider",
             "/relative/path",
         ] {
@@ -434,6 +435,29 @@ final class ProviderRedirectPolicyTests: XCTestCase {
             from: URL(string: "https://api.example.com/v1/request"),
             to: URL(string: "https://attacker.example/v1/redirected")
         ))
+        XCTAssertFalse(ProviderRedirectPolicy.allowsRedirect(
+            from: URL(string: "https://api.example.com/v1/request"),
+            to: URL(string: "https://user:pass@api.example.com/v1/redirected")
+        ))
+        XCTAssertFalse(ProviderRedirectPolicy.allowsRedirect(
+            from: URL(string: "https://api.example.com/v1/request"),
+            to: URL(string: "https://api.example.com/v1/redirected#fragment")
+        ))
+    }
+
+    func testWebSocketRedirectsUseTheSameOriginPolicy() {
+        XCTAssertTrue(ProviderRedirectPolicy.allowsRedirect(
+            from: URL(string: "wss://api.example.com/v1/realtime"),
+            to: URL(string: "wss://api.example.com/v1/realtime-next")
+        ))
+        XCTAssertFalse(ProviderRedirectPolicy.allowsRedirect(
+            from: URL(string: "wss://api.example.com/v1/realtime"),
+            to: URL(string: "wss://attacker.example/v1/realtime")
+        ))
+        XCTAssertFalse(ProviderRedirectPolicy.allowsRedirect(
+            from: URL(string: "wss://api.example.com/v1/realtime"),
+            to: URL(string: "ws://api.example.com/v1/realtime")
+        ))
     }
 
     func testAllowsSameOriginLoopbackDevelopmentRedirectOnly() {
@@ -444,6 +468,20 @@ final class ProviderRedirectPolicyTests: XCTestCase {
         XCTAssertFalse(ProviderRedirectPolicy.allowsRedirect(
             from: URL(string: "http://127.0.0.1:8080/v1/request"),
             to: URL(string: "http://127.0.0.1:8081/v1/redirected")
+        ))
+    }
+}
+
+final class ProviderValidationCommitPolicyTests: XCTestCase {
+    func testValidationResultMustStillMatchTheCurrentModeAtCommitTime() {
+        let localURL = "http://localhost:8080/v1"
+        XCTAssertTrue(ProviderValidationCommitPolicy.canCommit(
+            localURL,
+            currentMode: .localDevelopment
+        ))
+        XCTAssertFalse(ProviderValidationCommitPolicy.canCommit(
+            localURL,
+            currentMode: .production
         ))
     }
 }
