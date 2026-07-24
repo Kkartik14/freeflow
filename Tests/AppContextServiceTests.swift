@@ -60,6 +60,31 @@ private final class ManualRealtimeTimeoutScheduler: RealtimeTimeoutScheduler, @u
     }
 }
 
+private final class InlineNthRealtimeTimeoutScheduler: RealtimeTimeoutScheduler, @unchecked Sendable {
+    private let lock = NSLock()
+    private let firingCall: Int
+    private var callCount = 0
+
+    init(firingCall: Int) {
+        self.firingCall = firingCall
+    }
+
+    func schedule(
+        after delay: TimeInterval,
+        operation: @escaping @Sendable () -> Void
+    ) -> RealtimeTimeoutToken {
+        let token = ManualRealtimeTimeoutToken(delay: delay, operation: operation)
+        lock.lock()
+        callCount += 1
+        let shouldFire = callCount == firingCall
+        lock.unlock()
+        if shouldFire {
+            token.fire()
+        }
+        return token
+    }
+}
+
 private final class FakeRealtimeWebSocket: RealtimeWebSocketTransport, @unchecked Sendable {
     private let lock = NSLock()
     private var bufferedReceives: [Result<URLSessionWebSocketTask.Message, Error>] = []
@@ -223,6 +248,7 @@ struct AppContextServiceTests {
         await testRealtimeServiceRejectsSecondWaiterAndWrongItem()
         await testRealtimeTimeoutClosesBeforeFallbackAndFencesLateEvents()
         await testRealtimeTaskCancellationNeverFallsBack()
+        await testRealtimeInlineTimeoutsCannotBeLost()
         await testRealtimeSendFailuresPropagate()
         await testRealtimeOutboundQueueIsOrderedAndBounded()
         print("AppContextServiceTests passed")
@@ -443,6 +469,44 @@ struct AppContextServiceTests {
         expect(fileFallbackCount.value == 0, "Cancellation incorrectly started file fallback")
     }
 
+    private static func testRealtimeInlineTimeoutsCannotBeLost() async {
+        let initialSocket = FakeRealtimeWebSocket()
+        let initialService = makeRealtimeService(
+            socket: initialSocket,
+            scheduler: InlineNthRealtimeTimeoutScheduler(firingCall: 1)
+        )
+        try! initialService.start()
+        do {
+            _ = try await initialService.commitAndAwaitFinal()
+            fatalError("Inline commit timeout was lost")
+        } catch RealtimeTranscriptionError.timedOut(.commitAcknowledgement) {
+        } catch {
+            fatalError("Unexpected inline commit-timeout error: \(error)")
+        }
+        expect(initialSocket.cancelCount == 1, "Inline commit timeout did not close socket")
+
+        let resetSocket = FakeRealtimeWebSocket()
+        let resetService = makeRealtimeService(
+            socket: resetSocket,
+            scheduler: InlineNthRealtimeTimeoutScheduler(firingCall: 4)
+        )
+        try! resetService.start()
+        let finalWaiter = Task { try await resetService.commitAndAwaitFinal() }
+        await waitUntil {
+            resetSocket.sentOperations.contains("input_audio_buffer.commit")
+                && resetSocket.receiveWaiterCount == 1
+        }
+        resetSocket.emit(["type": "input_audio_buffer.committed", "item_id": "expected"])
+        do {
+            _ = try await finalWaiter.value
+            fatalError("Inline reset-idle timeout was lost")
+        } catch RealtimeTranscriptionError.timedOut(.idle) {
+        } catch {
+            fatalError("Unexpected inline idle-timeout error: \(error)")
+        }
+        expect(resetSocket.cancelCount == 1, "Inline idle timeout did not close socket")
+    }
+
     private static func testRealtimeSendFailuresPropagate() async {
         for operation in [
             "session.update",
@@ -516,7 +580,7 @@ struct AppContextServiceTests {
 
     private static func makeRealtimeService(
         socket: FakeRealtimeWebSocket,
-        scheduler: ManualRealtimeTimeoutScheduler,
+        scheduler: RealtimeTimeoutScheduler,
         timeouts: RealtimeTranscriptionTimeouts = .defaults,
         maximumPendingSendBytes: Int = 2 * 1_024 * 1_024
     ) -> RealtimeTranscriptionService {

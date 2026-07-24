@@ -3,7 +3,9 @@ import os.log
 
 private let realtimeLog = OSLog(subsystem: "com.zachlatta.freeflow", category: "RealtimeTranscription")
 
-protocol RealtimeWebSocketTransport: AnyObject {
+/// Implementations must support concurrent receive, serialized send, and
+/// idempotent cancel calls from different executors.
+protocol RealtimeWebSocketTransport: AnyObject, Sendable {
     func resume()
     func send(
         _ message: URLSessionWebSocketTask.Message,
@@ -15,7 +17,7 @@ protocol RealtimeWebSocketTransport: AnyObject {
 
 extension URLSessionWebSocketTask: RealtimeWebSocketTransport {}
 
-protocol RealtimeTimeoutToken: AnyObject {
+protocol RealtimeTimeoutToken: AnyObject, Sendable {
     func cancel()
 }
 
@@ -558,6 +560,15 @@ final class RealtimeTranscriptionService: @unchecked Sendable {
         let commitID = UUID()
         let idleID = UUID()
         let overallID = UUID()
+        let armed = stateQueue.sync { () -> Bool in
+            guard self.runID == runID, !finalization.isTerminal else { return false }
+            commitTimeoutID = commitID
+            idleTimeoutID = idleID
+            overallTimeoutID = overallID
+            return true
+        }
+        guard armed else { return false }
+
         let commit = timeoutScheduler.schedule(after: timeouts.commitAcknowledgement) { [weak self] in
             self?.handleTimeout(.commitAcknowledgement, runID: runID, timeoutID: commitID)
         }
@@ -568,13 +579,14 @@ final class RealtimeTranscriptionService: @unchecked Sendable {
             self?.handleTimeout(.overall, runID: runID, timeoutID: overallID)
         }
         let accepted = stateQueue.sync { () -> Bool in
-            guard self.runID == runID, !finalization.isTerminal else { return false }
+            guard self.runID == runID,
+                  !finalization.isTerminal,
+                  commitTimeoutID == commitID,
+                  idleTimeoutID == idleID,
+                  overallTimeoutID == overallID else { return false }
             commitTimeout = commit
             idleTimeout = idle
             overallTimeout = overall
-            commitTimeoutID = commitID
-            idleTimeoutID = idleID
-            overallTimeoutID = overallID
             return true
         }
         guard accepted else {
@@ -588,16 +600,27 @@ final class RealtimeTranscriptionService: @unchecked Sendable {
 
     private func resetIdleTimeout(runID: UUID) {
         let replacementID = UUID()
+        let armed = stateQueue.sync { () -> Bool in
+            guard self.runID == runID, idleTimeoutID != nil, !finalization.isTerminal else {
+                return false
+            }
+            idleTimeout?.cancel()
+            idleTimeout = nil
+            idleTimeoutID = replacementID
+            return true
+        }
+        guard armed else { return }
+
         let replacement = timeoutScheduler.schedule(after: timeouts.idle) { [weak self] in
             self?.handleTimeout(.idle, runID: runID, timeoutID: replacementID)
         }
         let accepted = stateQueue.sync { () -> Bool in
-            guard self.runID == runID, idleTimeout != nil, !finalization.isTerminal else {
+            guard self.runID == runID,
+                  idleTimeoutID == replacementID,
+                  !finalization.isTerminal else {
                 return false
             }
-            idleTimeout?.cancel()
             idleTimeout = replacement
-            idleTimeoutID = replacementID
             return true
         }
         if !accepted {
