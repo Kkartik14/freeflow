@@ -1854,3 +1854,333 @@ final class PipelineHistoryStoreCharacterizationTests: XCTestCase {
         )
     }
 }
+
+// MARK: - Credential storage
+
+final class CredentialMigrationPrecedenceTests: XCTestCase {
+    func testAnExistingDestinationValueWinsAndNeedsNoMigration() {
+        let resolution = CredentialMigration.resolve(
+            destination: "current",
+            plaintextFile: "file",
+            legacyKeychain: "legacy"
+        )
+
+        XCTAssertEqual(resolution.value, "current")
+        XCTAssertEqual(resolution.source, .destination)
+        XCTAssertFalse(resolution.requiresMigration)
+    }
+
+    func testThePlaintextFileWinsOverTheLegacyKeychain() {
+        let resolution = CredentialMigration.resolve(
+            destination: nil,
+            plaintextFile: "file",
+            legacyKeychain: "legacy"
+        )
+
+        XCTAssertEqual(resolution.value, "file")
+        XCTAssertEqual(resolution.source, .plaintextFile)
+        XCTAssertTrue(resolution.requiresMigration)
+    }
+
+    func testTheLegacyKeychainIsUsedWhenNoOtherSourceExists() {
+        let resolution = CredentialMigration.resolve(
+            destination: nil,
+            plaintextFile: nil,
+            legacyKeychain: "legacy"
+        )
+
+        XCTAssertEqual(resolution.value, "legacy")
+        XCTAssertEqual(resolution.source, .legacyKeychain)
+    }
+
+    func testWhitespaceOnlyValuesAreTreatedAsAbsent() {
+        let resolution = CredentialMigration.resolve(
+            destination: "   \n ",
+            plaintextFile: "  ",
+            legacyKeychain: "legacy"
+        )
+
+        XCTAssertEqual(resolution.value, "legacy")
+        XCTAssertEqual(resolution.source, .legacyKeychain)
+    }
+
+    func testValuesAreTrimmed() {
+        let resolution = CredentialMigration.resolve(
+            destination: nil,
+            plaintextFile: "  spaced-key \n",
+            legacyKeychain: nil
+        )
+
+        XCTAssertEqual(resolution.value, "spaced-key")
+    }
+
+    func testNoSourceResolvesToAbsent() {
+        XCTAssertEqual(
+            CredentialMigration.resolve(destination: nil, plaintextFile: nil, legacyKeychain: nil),
+            .absent
+        )
+    }
+}
+
+final class CredentialMigratorTests: XCTestCase {
+    private func makeSettingsFile(_ contents: [String: String]) throws -> PlaintextCredentialFile {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let url = directory.appendingPathComponent(".settings")
+        try JSONEncoder().encode(contents).write(to: url)
+        return PlaintextCredentialFile(url: url)
+    }
+
+    /// Regression: the previous implementation stored a single `keychain_migration_done`
+    /// marker, so examining the first account permanently stranded every other account.
+    func testEveryAccountMigratesRatherThanOnlyTheFirst() throws {
+        let destination = InMemoryCredentialStore()
+        let legacy = InMemoryCredentialStore(values: [
+            "groq_api_key": "legacy-groq",
+            "transcription_api_key": "legacy-transcription"
+        ])
+
+        let report = CredentialMigrator(
+            destination: destination,
+            legacyKeychain: legacy,
+            plaintextFile: nil
+        )
+        .migrate(accounts: ["groq_api_key", "transcription_api_key"])
+
+        XCTAssertEqual(destination.value(for: "groq_api_key"), "legacy-groq")
+        XCTAssertEqual(destination.value(for: "transcription_api_key"), "legacy-transcription")
+        XCTAssertEqual(Set(report.migratedAccounts), ["groq_api_key", "transcription_api_key"])
+        XCTAssertTrue(report.isClean)
+        XCTAssertTrue(legacy.storedAccounts.isEmpty)
+    }
+
+    func testAFailedDestinationWriteLeavesTheSourceIntact() throws {
+        let destination = InMemoryCredentialStore(
+            failureProvider: { operation, _ in
+                operation == .save ? CredentialStoreError.writeFailed(account: "groq_api_key", status: -25299) : nil
+            }
+        )
+        let legacy = InMemoryCredentialStore(values: ["groq_api_key": "legacy-groq"])
+
+        let report = CredentialMigrator(
+            destination: destination,
+            legacyKeychain: legacy,
+            plaintextFile: nil
+        )
+        .migrate(accounts: ["groq_api_key"])
+
+        XCTAssertEqual(legacy.value(for: "groq_api_key"), "legacy-groq")
+        XCTAssertTrue(legacy.deletedAccounts.isEmpty)
+        XCTAssertTrue(report.migratedAccounts.isEmpty)
+        XCTAssertEqual(report.failures.count, 1)
+    }
+
+    /// A store that reports success but does not persist must not cause source deletion.
+    func testAWriteThatDoesNotReadBackLeavesTheSourceIntact() throws {
+        let destination = InMemoryCredentialStore(silentlyDroppedAccounts: ["groq_api_key"])
+        let legacy = InMemoryCredentialStore(values: ["groq_api_key": "legacy-groq"])
+
+        let report = CredentialMigrator(
+            destination: destination,
+            legacyKeychain: legacy,
+            plaintextFile: nil
+        )
+        .migrate(accounts: ["groq_api_key"])
+
+        XCTAssertNil(destination.value(for: "groq_api_key"))
+        XCTAssertEqual(legacy.value(for: "groq_api_key"), "legacy-groq")
+        XCTAssertTrue(legacy.deletedAccounts.isEmpty)
+        XCTAssertTrue(report.migratedAccounts.isEmpty)
+        XCTAssertEqual(report.failures.count, 1)
+    }
+
+    func testAnUnreadableDestinationNeitherWritesNorDeletes() throws {
+        let destination = InMemoryCredentialStore(
+            failureProvider: { operation, _ in
+                operation == .load ? CredentialStoreError.readFailed(account: "groq_api_key", status: -25300) : nil
+            }
+        )
+        let legacy = InMemoryCredentialStore(values: ["groq_api_key": "legacy-groq"])
+
+        let report = CredentialMigrator(
+            destination: destination,
+            legacyKeychain: legacy,
+            plaintextFile: nil
+        )
+        .migrate(accounts: ["groq_api_key"])
+
+        XCTAssertEqual(legacy.value(for: "groq_api_key"), "legacy-groq")
+        XCTAssertTrue(legacy.deletedAccounts.isEmpty)
+        XCTAssertEqual(report.failures.count, 1)
+    }
+
+    func testAnExistingDestinationValueIsNotOverwrittenByAStaleSource() throws {
+        let destination = InMemoryCredentialStore(values: ["groq_api_key": "current"])
+        let legacy = InMemoryCredentialStore(values: ["groq_api_key": "stale"])
+        let settings = try makeSettingsFile(["groq_api_key": "also-stale"])
+
+        let report = CredentialMigrator(
+            destination: destination,
+            legacyKeychain: legacy,
+            plaintextFile: settings
+        )
+        .migrate(accounts: ["groq_api_key"])
+
+        XCTAssertEqual(destination.value(for: "groq_api_key"), "current")
+        XCTAssertTrue(report.migratedAccounts.isEmpty)
+        // The stale cleartext copies are still erased, since the destination is proven good.
+        XCTAssertNil(legacy.value(for: "groq_api_key"))
+        XCTAssertFalse(settings.exists)
+    }
+
+    func testMigratedPlaintextCredentialsAreErasedFromDisk() throws {
+        let destination = InMemoryCredentialStore()
+        let settings = try makeSettingsFile([
+            "groq_api_key": "file-groq",
+            "keychain_migration_done": "true"
+        ])
+
+        let report = CredentialMigrator(
+            destination: destination,
+            legacyKeychain: nil,
+            plaintextFile: settings
+        )
+        .migrate(accounts: ["groq_api_key"])
+
+        XCTAssertEqual(destination.value(for: "groq_api_key"), "file-groq")
+        XCTAssertTrue(report.isClean)
+        // Nothing but the legacy marker would remain, so the file is removed entirely.
+        XCTAssertFalse(settings.exists)
+    }
+
+    func testACorruptSettingsFileIsReportedAndPreserved() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let url = directory.appendingPathComponent(".settings")
+        let original = Data("{ not json".utf8)
+        try original.write(to: url)
+
+        let destination = InMemoryCredentialStore()
+        let legacy = InMemoryCredentialStore(values: ["groq_api_key": "legacy-groq"])
+
+        let report = CredentialMigrator(
+            destination: destination,
+            legacyKeychain: legacy,
+            plaintextFile: PlaintextCredentialFile(url: url)
+        )
+        .migrate(accounts: ["groq_api_key"])
+
+        XCTAssertEqual(report.failures.count, 1)
+        // The corrupt file is preserved byte for byte for inspection.
+        XCTAssertEqual(try Data(contentsOf: url), original)
+        // A corrupt file does not block migrating the legacy Keychain item.
+        XCTAssertEqual(destination.value(for: "groq_api_key"), "legacy-groq")
+    }
+
+    func testMigrationIsIdempotent() throws {
+        let destination = InMemoryCredentialStore()
+        let legacy = InMemoryCredentialStore(values: ["groq_api_key": "legacy-groq"])
+        let migrator = CredentialMigrator(
+            destination: destination,
+            legacyKeychain: legacy,
+            plaintextFile: nil
+        )
+
+        _ = migrator.migrate(accounts: ["groq_api_key"])
+        let second = migrator.migrate(accounts: ["groq_api_key"])
+
+        XCTAssertEqual(destination.value(for: "groq_api_key"), "legacy-groq")
+        XCTAssertTrue(second.migratedAccounts.isEmpty)
+        XCTAssertTrue(second.isClean)
+    }
+
+    func testAnAbsentCredentialIsNotInvented() throws {
+        let destination = InMemoryCredentialStore()
+
+        let report = CredentialMigrator(
+            destination: destination,
+            legacyKeychain: InMemoryCredentialStore(),
+            plaintextFile: nil
+        )
+        .migrate(accounts: ["groq_api_key"])
+
+        XCTAssertTrue(destination.storedAccounts.isEmpty)
+        XCTAssertTrue(report.migratedAccounts.isEmpty)
+        XCTAssertTrue(report.isClean)
+    }
+}
+
+final class PlaintextCredentialFileTests: XCTestCase {
+    private func makeFile(_ contents: [String: String]) throws -> PlaintextCredentialFile {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let url = directory.appendingPathComponent(".settings")
+        try JSONEncoder().encode(contents).write(to: url)
+        return PlaintextCredentialFile(url: url)
+    }
+
+    func testAMissingFileIsNotAnError() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+            .appendingPathComponent(".settings")
+
+        XCTAssertEqual(try PlaintextCredentialFile(url: url).loadAll(), [:])
+    }
+
+    func testTheLegacyMigrationMarkerIsNotTreatedAsACredential() throws {
+        let file = try makeFile([
+            "groq_api_key": "value",
+            "keychain_migration_done": "true"
+        ])
+
+        XCTAssertEqual(try file.loadAll(), ["groq_api_key": "value"])
+    }
+
+    func testRemainingCredentialsSurviveAPartialRemoval() throws {
+        let file = try makeFile([
+            "groq_api_key": "value",
+            "transcription_api_key": "other"
+        ])
+
+        try file.removeAccounts(["groq_api_key"])
+
+        XCTAssertEqual(try file.loadAll(), ["transcription_api_key": "other"])
+    }
+
+    func testARewrittenFileIsOwnerOnlyFromCreation() throws {
+        let file = try makeFile([
+            "groq_api_key": "value",
+            "transcription_api_key": "other"
+        ])
+
+        try file.removeAccounts(["groq_api_key"])
+
+        let attributes = try FileManager.default.attributesOfItem(atPath: file.url.path)
+        XCTAssertEqual(attributes[.posixPermissions] as? Int, 0o600)
+    }
+
+    func testTheFileIsDeletedOnceNoCredentialRemains() throws {
+        let file = try makeFile(["groq_api_key": "value"])
+
+        try file.removeAccounts(["groq_api_key"])
+
+        XCTAssertFalse(file.exists)
+    }
+
+    func testACorruptFileThrowsAndIsPreserved() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let url = directory.appendingPathComponent(".settings")
+        try Data("{".utf8).write(to: url)
+        let file = PlaintextCredentialFile(url: url)
+
+        XCTAssertThrowsError(try file.loadAll()) { error in
+            XCTAssertEqual(error as? PlaintextCredentialFileError, .corrupt(path: url.path))
+        }
+        XCTAssertTrue(file.exists)
+    }
+}

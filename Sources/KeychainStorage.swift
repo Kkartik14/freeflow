@@ -1,117 +1,70 @@
 import Foundation
-import Security
 
-enum AppSettingsStorage {
-    private static let bundleID = Bundle.main.bundleIdentifier ?? "com.zachlatta.freeflow"
+/// Keychain-backed credential storage for the app's provider credentials.
+///
+/// This replaces the previous `AppSettingsStorage`, which kept active credentials as
+/// plaintext JSON in Application Support and used Security.framework only to migrate old
+/// items *out* of the Keychain. See `local/research/decision-gate-a.md` for the frozen
+/// service names, accessibility class, and migration precedence.
+enum AppCredentialStorage {
+    /// The accounts that live in the Keychain, frozen at Decision Gate A.
+    ///
+    /// The two URL accounts are stored alongside the two secrets so that there is a single
+    /// store and a single migration, and so no writable cleartext file has to survive.
+    static let managedAccounts = [
+        "groq_api_key",
+        "transcription_api_key",
+        "api_base_url",
+        "transcription_api_url"
+    ]
 
-    private static var storageDirectory: URL {
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        let appName = AppName.displayName
-        let dir = appSupport.appendingPathComponent(appName, isDirectory: true)
-        if !FileManager.default.fileExists(atPath: dir.path) {
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        }
-        return dir
+    /// Stateless; the store only carries its service name.
+    private static var store: KeychainCredentialStore {
+        KeychainCredentialStore.forRunningApp()
     }
 
-    private static var settingsFileURL: URL {
-        storageDirectory.appendingPathComponent(".settings")
+    private static var legacyKeychainStore: KeychainCredentialStore {
+        KeychainCredentialStore.legacyFreeFlowStore()
     }
 
-    // MARK: - Public API
-
-    static func load(account: String) -> String? {
-        migrateFromKeychainIfNeeded(account: account)
-        let dict = loadSettings()
-        return dict[account]
-    }
-
-    static func save(_ value: String, account: String) {
-        var dict = loadSettings()
-        dict[account] = value
-        writeSettings(dict)
-    }
-
-    static func delete(account: String) {
-        var dict = loadSettings()
-        dict.removeValue(forKey: account)
-        writeSettings(dict)
-    }
-
-    // MARK: - File I/O
-
-    private static func loadSettings() -> [String: String] {
-        let url = settingsFileURL
-        guard FileManager.default.fileExists(atPath: url.path),
-              let data = try? Data(contentsOf: url),
-              let dict = try? JSONDecoder().decode([String: String].self, from: data) else {
-            return [:]
-        }
-        return dict
-    }
-
-    private static func writeSettings(_ dict: [String: String]) {
-        guard let data = try? JSONEncoder().encode(dict) else { return }
-        let url = settingsFileURL
-        try? data.write(to: url, options: [.atomic])
-        // Restrict to owner-only read/write (0600)
-        try? FileManager.default.setAttributes(
-            [.posixPermissions: 0o600],
-            ofItemAtPath: url.path
-        )
-    }
-
-    // MARK: - One-time migration from Keychain
-
-    private static let migrationDoneKey = "keychain_migration_done"
-
-    private static func migrateFromKeychainIfNeeded(account: String) {
-        let dict = loadSettings()
-        if dict[migrationDoneKey] != nil { return }
-
-        // Try to load from Keychain
-        if let keychainValue = loadFromKeychain(account: account),
-           !keychainValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            var updated = dict
-            updated[account] = keychainValue
-            updated[migrationDoneKey] = "true"
-            writeSettings(updated)
-            // Clean up old keychain entry
-            deleteFromKeychain(account: account)
-        } else {
-            // Mark migration as done even if nothing was in Keychain
-            var updated = dict
-            updated[migrationDoneKey] = "true"
-            writeSettings(updated)
-        }
-    }
-
-    // MARK: - Legacy Keychain helpers (for migration only)
-
-    private static func loadFromKeychain(account: String) -> String? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: bundleID,
-            kSecAttrAccount as String: account,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
-        ]
-        var result: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        guard status == errSecSuccess,
-              let data = result as? Data,
-              let value = String(data: data, encoding: .utf8) else {
+    private static var legacySettingsFile: PlaintextCredentialFile? {
+        guard let appSupport = FileManager.default.urls(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask
+        ).first else {
             return nil
         }
-        return value
+        let url = appSupport
+            .appendingPathComponent(AppName.displayName, isDirectory: true)
+            .appendingPathComponent(".settings")
+        return PlaintextCredentialFile(url: url)
     }
 
-    private static func deleteFromKeychain(account: String) {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: bundleID,
-            kSecAttrAccount as String: account
-        ]
-        SecItemDelete(query as CFDictionary)
+    /// Moves any credential still held in the plaintext settings file or the legacy
+    /// FreeFlow Keychain into the frozen service. Safe to call on every launch.
+    ///
+    /// Callers must surface the returned failures. A silent failure here is what allowed
+    /// the previous implementation to delete a user's only copy of a key.
+    static func migrateLegacyCredentials() -> CredentialMigrationReport {
+        CredentialMigrator(
+            destination: store,
+            legacyKeychain: legacyKeychainStore,
+            plaintextFile: legacySettingsFile
+        )
+        .migrate(accounts: managedAccounts)
+    }
+
+    /// Returns `nil` when the credential is absent. Throws when storage failed, so an
+    /// unreadable Keychain is never presented to the user as an empty field.
+    static func load(account: String) throws -> String? {
+        try store.loadNonEmpty(account: account)
+    }
+
+    static func save(_ value: String, account: String) throws {
+        try store.save(value, account: account)
+    }
+
+    static func delete(account: String) throws {
+        try store.delete(account: account)
     }
 }

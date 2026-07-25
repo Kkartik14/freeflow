@@ -3,4 +3,6 @@ build/
 *.swp
 .env
 .build
+.swiftpm/
+node_modules/
 local/

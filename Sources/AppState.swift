@@ -646,7 +646,18 @@ final class AppState: ObservableObject, @unchecked Sendable {
     init() {
         UserDefaults.standard.removeObject(forKey: "force_http2_transcription")
         let hasCompletedSetup = UserDefaults.standard.bool(forKey: "hasCompletedSetup")
-        let apiKey = Self.loadStoredAPIKey(account: apiKeyStorageKey)
+
+        // Must precede every credential read so the first launch after upgrading reads the
+        // migrated values rather than an empty Keychain.
+        var credentialStartupErrors: [String] = []
+        let credentialMigration = AppCredentialStorage.migrateLegacyCredentials()
+        credentialStartupErrors.append(contentsOf: credentialMigration.failures)
+        credentialStartupErrors.append(contentsOf: credentialMigration.residualSourceFailures)
+
+        let apiKey = Self.loadStoredAPIKey(
+            account: apiKeyStorageKey,
+            errors: &credentialStartupErrors
+        )
         let allowLocalDevelopmentProviderEndpoints = UserDefaults.standard.bool(
             forKey: Self.allowLocalDevelopmentProviderEndpointsStorageKey
         )
@@ -655,15 +666,22 @@ final class AppState: ObservableObject, @unchecked Sendable {
             : .production
         let apiBaseURL = Self.loadStoredAPIBaseURL(
             account: "api_base_url",
-            mode: providerEndpointMode
+            mode: providerEndpointMode,
+            errors: &credentialStartupErrors
         )
         let transcriptionModel = UserDefaults.standard.string(forKey: transcriptionModelStorageKey) ?? Self.defaultTranscriptionModel
-        let storedTranscriptionAPIURL = Self.loadOptionalStoredAPIValue(account: transcriptionAPIURLStorageKey)
+        let storedTranscriptionAPIURL = Self.loadOptionalStoredAPIValue(
+            account: transcriptionAPIURLStorageKey,
+            errors: &credentialStartupErrors
+        )
         let transcriptionAPIURL = (try? ProviderEndpoint.parse(
             storedTranscriptionAPIURL,
             mode: providerEndpointMode
         )) == nil ? "" : storedTranscriptionAPIURL
-        let transcriptionAPIKey = Self.loadStoredAPIKey(account: transcriptionAPIKeyStorageKey)
+        let transcriptionAPIKey = Self.loadStoredAPIKey(
+            account: transcriptionAPIKeyStorageKey,
+            errors: &credentialStartupErrors
+        )
         let postProcessingModel = UserDefaults.standard.string(forKey: postProcessingModelStorageKey) ?? Self.defaultPostProcessingModel
         let postProcessingFallbackModel = Self.loadStoredPostProcessingFallbackModel(
             key: postProcessingFallbackModelStorageKey
@@ -832,8 +850,9 @@ final class AppState: ObservableObject, @unchecked Sendable {
         self.hasScreenRecordingPermission = initialScreenCapturePermission
         self.launchAtLogin = SMAppService.mainApp.status == .enabled
         self.selectedMicrophoneID = selectedMicrophoneID
-        if !historyStartupErrors.isEmpty {
-            self.errorMessage = historyStartupErrors.joined(separator: "\n")
+        let startupErrors = credentialStartupErrors + historyStartupErrors
+        if !startupErrors.isEmpty {
+            self.errorMessage = startupErrors.joined(separator: "\n")
         }
         self.precomputeMacros()
 
@@ -887,19 +906,34 @@ final class AppState: ObservableObject, @unchecked Sendable {
         audioDeviceObservers.removeAll()
     }
 
-    private static func loadStoredAPIKey(account: String) -> String {
-        if let storedKey = AppSettingsStorage.load(account: account), !storedKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return storedKey
+    /// A failed credential read is reported rather than returned as an empty value, so a
+    /// storage failure is never shown to the user as a cleared API key.
+    private static func loadStoredAPIKey(account: String, errors: inout [String]) -> String {
+        do {
+            return try AppCredentialStorage.load(account: account) ?? ""
+        } catch {
+            errors.append(error.localizedDescription)
+            return ""
         }
-        return ""
     }
 
     private func persistAPIKey(_ value: String) {
+        persistCredential(value, account: apiKeyStorageKey)
+    }
+
+    /// Writes or clears one credential, surfacing storage failures.
+    ///
+    /// A silently dropped write previously left the user believing a key was saved.
+    private func persistCredential(_ value: String, account: String) {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
-            AppSettingsStorage.delete(account: apiKeyStorageKey)
-        } else {
-            AppSettingsStorage.save(trimmed, account: apiKeyStorageKey)
+        do {
+            if trimmed.isEmpty {
+                try AppCredentialStorage.delete(account: account)
+            } else {
+                try AppCredentialStorage.save(trimmed, account: account)
+            }
+        } catch {
+            errorMessage = error.localizedDescription
         }
     }
 
@@ -927,13 +961,18 @@ final class AppState: ObservableObject, @unchecked Sendable {
 
     private static func loadStoredAPIBaseURL(
         account: String,
-        mode: ProviderEndpointMode
+        mode: ProviderEndpointMode,
+        errors: inout [String]
     ) -> String {
-        if let stored = AppSettingsStorage.load(account: account) {
-            let trimmed = stored.trimmingCharacters(in: .whitespacesAndNewlines)
-            if (try? ProviderEndpoint.parse(trimmed, mode: mode)) != nil {
-                return trimmed
+        do {
+            if let stored = try AppCredentialStorage.load(account: account) {
+                let trimmed = stored.trimmingCharacters(in: .whitespacesAndNewlines)
+                if (try? ProviderEndpoint.parse(trimmed, mode: mode)) != nil {
+                    return trimmed
+                }
             }
+        } catch {
+            errors.append(error.localizedDescription)
         }
         return defaultAPIBaseURL
     }
@@ -1065,18 +1104,18 @@ final class AppState: ObservableObject, @unchecked Sendable {
     private func persistAPIBaseURL(_ value: String) {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty || trimmed == Self.defaultAPIBaseURL {
-            AppSettingsStorage.delete(account: apiBaseURLStorageKey)
+            persistCredential("", account: apiBaseURLStorageKey)
         } else if (try? ProviderEndpoint.parse(trimmed, mode: providerEndpointMode)) != nil {
-            AppSettingsStorage.save(trimmed, account: apiBaseURLStorageKey)
+            persistCredential(trimmed, account: apiBaseURLStorageKey)
         }
     }
 
     private func persistTranscriptionAPIURL(_ value: String) {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
-            AppSettingsStorage.delete(account: transcriptionAPIURLStorageKey)
+            persistCredential("", account: transcriptionAPIURLStorageKey)
         } else if (try? ProviderEndpoint.parse(trimmed, mode: providerEndpointMode)) != nil {
-            AppSettingsStorage.save(trimmed, account: transcriptionAPIURLStorageKey)
+            persistCredential(trimmed, account: transcriptionAPIURLStorageKey)
         }
     }
 
@@ -1092,17 +1131,16 @@ final class AppState: ObservableObject, @unchecked Sendable {
     }
 
     private func persistOptionalAPIValue(_ value: String, account: String) {
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
-            AppSettingsStorage.delete(account: account)
-        } else {
-            AppSettingsStorage.save(trimmed, account: account)
-        }
+        persistCredential(value, account: account)
     }
 
-    private static func loadOptionalStoredAPIValue(account: String) -> String {
-        let stored = AppSettingsStorage.load(account: account) ?? ""
-        return stored.trimmingCharacters(in: .whitespacesAndNewlines)
+    private static func loadOptionalStoredAPIValue(account: String, errors: inout [String]) -> String {
+        do {
+            return try AppCredentialStorage.load(account: account) ?? ""
+        } catch {
+            errors.append(error.localizedDescription)
+            return ""
+        }
     }
 
     private static func normalizeTranscriptionLanguage(_ language: String) -> String {
