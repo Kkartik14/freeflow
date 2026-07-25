@@ -133,7 +133,7 @@ Behavior:
 """
 
     private let apiKey: String
-    private let baseURL: String
+    private let endpoint: ProviderEndpoint?
     private let preferredModel: String
     private let preferredFallbackModel: String
     private let instructionExecutionGuardEnabled: Bool
@@ -151,10 +151,14 @@ Behavior:
         baseURL: String = "https://api.groq.com/openai/v1",
         preferredModel: String = "",
         preferredFallbackModel: String = "",
-        instructionExecutionGuardEnabled: Bool = true
+        instructionExecutionGuardEnabled: Bool = true,
+        allowLocalDevelopmentHTTP: Bool = false
     ) {
         self.apiKey = apiKey
-        self.baseURL = baseURL
+        self.endpoint = try? ProviderEndpoint.parse(
+            baseURL,
+            mode: allowLocalDevelopmentHTTP ? .localDevelopment : .production
+        )
         self.preferredModel = preferredModel.trimmingCharacters(in: .whitespacesAndNewlines)
         self.preferredFallbackModel = preferredFallbackModel.trimmingCharacters(in: .whitespacesAndNewlines)
         self.instructionExecutionGuardEnabled = instructionExecutionGuardEnabled
@@ -267,6 +271,9 @@ Behavior:
         let trimmedVoiceCommand = voiceCommand.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedSelectedText.isEmpty else {
             throw PostProcessingError.invalidInput("Selected text must not be empty")
+        }
+        guard ContextTextPolicy.isValidEditSelection(selectedText) else {
+            throw PostProcessingError.invalidInput("Selected text exceeds the Edit Mode size limit")
         }
         guard !trimmedVoiceCommand.isEmpty else {
             throw PostProcessingError.invalidInput("Voice command must not be empty")
@@ -474,7 +481,7 @@ Behavior:
         customSystemPrompt: String = "",
         outputLanguage: String = ""
     ) async throws -> PostProcessingResult {
-        var request = URLRequest(url: URL(string: "\(baseURL)/chat/completions")!)
+        var request = URLRequest(url: try chatCompletionsURL())
         request.httpMethod = "POST"
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -614,7 +621,7 @@ Model: \(model)
         customVocabulary: [String],
         outputLanguage: String = ""
     ) async throws -> PostProcessingResult {
-        var request = URLRequest(url: URL(string: "\(baseURL)/chat/completions")!)
+        var request = URLRequest(url: try chatCompletionsURL())
         request.httpMethod = "POST"
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -798,7 +805,7 @@ Model: \(model)
         targetLanguage: String,
         model: String
     ) async throws -> PostProcessingResult {
-        var request = URLRequest(url: URL(string: "\(baseURL)/chat/completions")!)
+        var request = URLRequest(url: try chatCompletionsURL())
         request.httpMethod = "POST"
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -992,5 +999,12 @@ Model: \(model)
 
         guard !terms.isEmpty else { return "" }
         return terms.joined(separator: ", ")
+    }
+
+    private func chatCompletionsURL() throws -> URL {
+        guard let endpoint else {
+            throw PostProcessingError.invalidInput("Provider endpoint must be a valid HTTPS URL.")
+        }
+        return endpoint.restURL(appending: ["chat", "completions"])
     }
 }

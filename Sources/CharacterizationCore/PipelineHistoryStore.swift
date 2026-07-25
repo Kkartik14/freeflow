@@ -1,20 +1,81 @@
 import Foundation
-import CoreData
+@preconcurrency import CoreData
+
+enum PipelineHistoryStoreError: LocalizedError {
+    case selectedTextTooLarge
+    case capturedSelectionTooLarge
+    case storeUnavailable(String)
+    case operationFailed(operation: String, message: String)
+    case duplicateIdentifier
+    case historyEntryNotFound
+
+    var errorDescription: String? {
+        switch self {
+        case .selectedTextTooLarge:
+            return "Edit Mode selected text exceeds the history size limit."
+        case .capturedSelectionTooLarge:
+            return "Captured context selection exceeds the history size limit."
+        case .storeUnavailable(let message):
+            return "Run history is unavailable: \(message)"
+        case .operationFailed(let operation, let message):
+            return "Run history \(operation) failed: \(message)"
+        case .duplicateIdentifier:
+            return "A run history entry with this identifier already exists."
+        case .historyEntryNotFound:
+            return "The run history entry no longer exists."
+        }
+    }
+}
 
 final class PipelineHistoryStore {
+    enum Operation: Hashable {
+        case persistentStoreLoad
+        case historyFetch
+        case mutationFetch
+        case save
+    }
+
+    enum StorageLocation {
+        case applicationSupport
+        case sqlite(URL)
+        case inMemory
+    }
+
     private let container: NSPersistentContainer
     private let isStoreLoaded: Bool
+    private let storeLoadError: Error?
+    private let failureProvider: (Operation) -> Error?
+    private static let managedObjectModel = makeModel()
 
-    init() {
-        let model = Self.makeModel()
-        container = NSPersistentContainer(name: "PipelineHistory", managedObjectModel: model)
+    convenience init() {
+        self.init(storage: .applicationSupport)
+    }
+
+    init(
+        storage: StorageLocation,
+        failureProvider: @escaping (Operation) -> Error? = { _ in nil }
+    ) {
+        self.failureProvider = failureProvider
+        container = NSPersistentContainer(
+            name: "PipelineHistory",
+            managedObjectModel: Self.managedObjectModel
+        )
 
         var storeURL: URL?
-        if let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
-            let appName = AppName.displayName
-            let baseURL = appSupport.appendingPathComponent(appName, isDirectory: true)
-            try? FileManager.default.createDirectory(at: baseURL, withIntermediateDirectories: true)
-            storeURL = baseURL.appendingPathComponent("PipelineHistory.sqlite")
+        switch storage {
+        case .applicationSupport:
+            if let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+                let appName = AppName.displayName
+                let baseURL = appSupport.appendingPathComponent(appName, isDirectory: true)
+                try? FileManager.default.createDirectory(at: baseURL, withIntermediateDirectories: true)
+                storeURL = baseURL.appendingPathComponent("PipelineHistory.sqlite")
+            }
+        case .sqlite(let url):
+            storeURL = url
+        case .inMemory:
+            let description = NSPersistentStoreDescription()
+            description.type = NSInMemoryStoreType
+            container.persistentStoreDescriptions = [description]
         }
 
         if let storeURL {
@@ -22,72 +83,92 @@ final class PipelineHistoryStore {
             description.shouldMigrateStoreAutomatically = true
             description.shouldInferMappingModelAutomatically = true
             container.persistentStoreDescriptions = [description]
-        } else {
+        } else if case .applicationSupport = storage {
             container.persistentStoreDescriptions = [NSPersistentStoreDescription()]
         }
 
-        if Self.loadPersistentStoresSynchronously(container: container) == nil {
+        let loadError = failureProvider(.persistentStoreLoad)
+            ?? Self.loadPersistentStoresSynchronously(container: container)
+        if loadError == nil {
             isStoreLoaded = true
+            storeLoadError = nil
         } else {
-            if let storeURL {
-                print("[PipelineHistoryStore] Failed to load persistent store at \(storeURL.path). Attempting recovery.")
-                Self.destroySQLiteStoreFiles(at: storeURL)
-
-                // Clear any partially loaded stores and reset descriptions before retrying.
-                let coordinator = container.persistentStoreCoordinator
-                for store in coordinator.persistentStores {
-                    try? coordinator.remove(store)
-                }
-
-                let recoveryDescription = NSPersistentStoreDescription(url: storeURL)
-                recoveryDescription.shouldMigrateStoreAutomatically = true
-                recoveryDescription.shouldInferMappingModelAutomatically = true
-                container.persistentStoreDescriptions = [recoveryDescription]
-            }
-
-            if Self.loadPersistentStoresSynchronously(container: container) == nil {
-                isStoreLoaded = true
-            } else {
-                print("[PipelineHistoryStore] Failed to recover persistent store. Falling back to in-memory history.")
-                let coordinator = container.persistentStoreCoordinator
-                for store in coordinator.persistentStores {
-                    try? coordinator.remove(store)
-                }
-                let description = NSPersistentStoreDescription()
-                description.type = NSInMemoryStoreType
-                container.persistentStoreDescriptions = [description]
-                isStoreLoaded = Self.loadPersistentStoresSynchronously(container: container) == nil
+            isStoreLoaded = false
+            storeLoadError = loadError
+            if let storeURL, let loadError {
+                print("[PipelineHistoryStore] Preserving unloadable history store at \(storeURL.path): \(loadError.localizedDescription)")
             }
         }
     }
 
-    func loadAllHistory() -> [PipelineHistoryItem] {
-        guard isStoreLoaded else { return [] }
+    func loadAllHistory() throws -> [PipelineHistoryItem] {
+        try requireStore()
         var result: [PipelineHistoryItem] = []
+        var thrownError: Error?
         container.viewContext.performAndWait {
-            let request = pipelineHistoryRequest()
-            request.sortDescriptors = [NSSortDescriptor(key: "timestamp", ascending: false)]
-            guard let entities = try? container.viewContext.fetch(request) else { return }
-            result = entities.compactMap(Self.makeHistoryItem(from:))
+            do {
+                try failIfInjected(.historyFetch, operation: "load")
+                let request = pipelineHistoryRequest()
+                request.sortDescriptors = [NSSortDescriptor(key: "timestamp", ascending: false)]
+                let entities = try container.viewContext.fetch(request)
+                result = entities.compactMap(Self.makeHistoryItem(from:))
+            } catch {
+                thrownError = typed(error, operation: "load")
+            }
         }
+        if let thrownError { throw thrownError }
         return result
     }
 
     func append(_ item: PipelineHistoryItem, maxCount: Int) throws -> [String] {
-        guard isStoreLoaded else { return [] }
-        try insert(item)
-        return try trim(to: maxCount)
+        try requireStore()
+        try Self.validateSensitiveText(in: item)
+        var removedAudioFileNames: [String] = []
+        var thrownError: Error?
+        container.viewContext.performAndWait {
+            do {
+                try failIfInjected(.mutationFetch, operation: "append")
+                let duplicateRequest = pipelineHistoryRequest()
+                duplicateRequest.predicate = NSPredicate(format: "id == %@", item.id as CVarArg)
+                guard try container.viewContext.fetch(duplicateRequest).isEmpty else {
+                    throw PipelineHistoryStoreError.duplicateIdentifier
+                }
+                insert(item, into: container.viewContext)
+
+                let request = pipelineHistoryRequest()
+                request.sortDescriptors = [NSSortDescriptor(key: "timestamp", ascending: false)]
+                let entities = try container.viewContext.fetch(request)
+                let keepCount = max(0, maxCount)
+                if entities.count > keepCount {
+                    let dropped = entities[keepCount...]
+                    removedAudioFileNames = dropped.compactMap(\.audioFileName)
+                    for entity in dropped {
+                        container.viewContext.delete(entity)
+                    }
+                }
+                try saveContext()
+            } catch {
+                container.viewContext.rollback()
+                thrownError = typed(error, operation: "append")
+            }
+        }
+        if let thrownError { throw thrownError }
+        return removedAudioFileNames
     }
 
     func update(_ item: PipelineHistoryItem) throws {
-        guard isStoreLoaded else { return }
+        try requireStore()
+        try Self.validateSensitiveText(in: item)
 
         var thrownError: Error?
         container.viewContext.performAndWait {
             do {
+                try failIfInjected(.mutationFetch, operation: "update")
                 let request = pipelineHistoryRequest()
                 request.predicate = NSPredicate(format: "id == %@", item.id as CVarArg)
-                guard let entity = try container.viewContext.fetch(request).first else { return }
+                guard let entity = try container.viewContext.fetch(request).first else {
+                    throw PipelineHistoryStoreError.historyEntryNotFound
+                }
                 entity.intent = item.intent.rawValue
                 entity.selectedText = item.selectedText
                 entity.capturedSelection = item.capturedSelection
@@ -103,19 +184,20 @@ final class PipelineHistoryStore {
                 entity.contextWindowTitle = item.contextWindowTitle
                 try saveContext()
             } catch {
-                thrownError = error
+                thrownError = typed(error, operation: "update")
             }
         }
         if let thrownError { throw thrownError }
     }
 
     func delete(id: UUID) throws -> String? {
-        guard isStoreLoaded else { return nil }
+        try requireStore()
 
         var deletedAudioFileName: String?
         var thrownError: Error?
         container.viewContext.performAndWait {
             do {
+                try failIfInjected(.mutationFetch, operation: "delete")
                 let request = pipelineHistoryRequest()
                 request.predicate = NSPredicate(format: "id == %@", id as CVarArg)
                 guard let entity = try container.viewContext.fetch(request).first else { return }
@@ -123,7 +205,7 @@ final class PipelineHistoryStore {
                 container.viewContext.delete(entity)
                 try saveContext()
             } catch {
-                thrownError = error
+                thrownError = typed(error, operation: "delete")
             }
         }
         if let thrownError { throw thrownError }
@@ -131,22 +213,27 @@ final class PipelineHistoryStore {
     }
 
     func clearAll() throws -> [String] {
-        guard isStoreLoaded else { return [] }
+        try deleteAll(operationName: "clear")
+    }
+
+    private func deleteAll(operationName: String) throws -> [String] {
+        try requireStore()
 
         var audioFileNames: [String] = []
         var thrownError: Error?
         container.viewContext.performAndWait {
             do {
+                try failIfInjected(.mutationFetch, operation: operationName)
                 let request = pipelineHistoryRequest()
                 request.sortDescriptors = [NSSortDescriptor(key: "timestamp", ascending: false)]
-                guard let entities = try? container.viewContext.fetch(request) else { return }
+                let entities = try container.viewContext.fetch(request)
                 audioFileNames = entities.compactMap(\.audioFileName)
                 for entity in entities {
                     container.viewContext.delete(entity)
                 }
                 try saveContext()
             } catch {
-                thrownError = error
+                thrownError = typed(error, operation: operationName)
             }
         }
         if let thrownError { throw thrownError }
@@ -154,9 +241,9 @@ final class PipelineHistoryStore {
     }
 
     func trim(to maxCount: Int) throws -> [String] {
-        guard isStoreLoaded else { return [] }
+        try requireStore()
         guard maxCount > 0 else {
-            let audioFileNames = try clearAll()
+            let audioFileNames = try deleteAll(operationName: "trim")
             return audioFileNames
         }
 
@@ -164,9 +251,11 @@ final class PipelineHistoryStore {
         var thrownError: Error?
         container.viewContext.performAndWait {
             do {
+                try failIfInjected(.mutationFetch, operation: "trim")
                 let request = pipelineHistoryRequest()
                 request.sortDescriptors = [NSSortDescriptor(key: "timestamp", ascending: false)]
-                guard let entities = try? container.viewContext.fetch(request), entities.count > maxCount else { return }
+                let entities = try container.viewContext.fetch(request)
+                guard entities.count > maxCount else { return }
                 let dropped = entities[maxCount...]
                 audioFileNames = dropped.compactMap(\.audioFileName)
                 for entity in dropped {
@@ -174,58 +263,84 @@ final class PipelineHistoryStore {
                 }
                 try saveContext()
             } catch {
-                thrownError = error
+                thrownError = typed(error, operation: "trim")
             }
         }
         if let thrownError { throw thrownError }
         return audioFileNames
     }
 
-    private func insert(_ item: PipelineHistoryItem) throws {
-        guard isStoreLoaded else { return }
+    private func insert(_ item: PipelineHistoryItem, into context: NSManagedObjectContext) {
+        let entity = PipelineHistoryEntry(context: context)
+        entity.id = item.id
+        entity.intent = item.intent.rawValue
+        entity.selectedText = item.selectedText
+        entity.capturedSelection = item.capturedSelection
+        entity.timestamp = item.timestamp
+        entity.rawTranscript = item.rawTranscript
+        entity.postProcessedTranscript = item.postProcessedTranscript
+        entity.postProcessingPrompt = item.postProcessingPrompt
+        entity.systemPrompt = item.systemPrompt
+        entity.contextSummary = item.contextSummary
+        entity.contextSystemPrompt = item.contextSystemPrompt
+        entity.contextPrompt = item.contextPrompt
+        entity.contextScreenshotDataURL = item.contextScreenshotDataURL
+        entity.contextScreenshotStatus = item.contextScreenshotStatus
+        entity.postProcessingStatus = item.postProcessingStatus
+        entity.debugStatus = item.debugStatus
+        entity.customVocabulary = item.customVocabulary
+        entity.audioFileName = item.audioFileName
+        entity.contextAppName = item.contextAppName
+        entity.contextBundleIdentifier = item.contextBundleIdentifier
+        entity.contextWindowTitle = item.contextWindowTitle
+    }
 
-        var thrownError: Error?
-        container.viewContext.performAndWait {
-            do {
-                let context = container.viewContext
-                let entity = PipelineHistoryEntry(context: context)
-                entity.id = item.id
-                entity.intent = item.intent.rawValue
-                entity.selectedText = item.selectedText
-                entity.capturedSelection = item.capturedSelection
-                entity.timestamp = item.timestamp
-                entity.rawTranscript = item.rawTranscript
-                entity.postProcessedTranscript = item.postProcessedTranscript
-                entity.postProcessingPrompt = item.postProcessingPrompt
-                entity.systemPrompt = item.systemPrompt
-                entity.contextSummary = item.contextSummary
-                entity.contextSystemPrompt = item.contextSystemPrompt
-                entity.contextPrompt = item.contextPrompt
-                entity.contextScreenshotDataURL = item.contextScreenshotDataURL
-                entity.contextScreenshotStatus = item.contextScreenshotStatus
-                entity.postProcessingStatus = item.postProcessingStatus
-                entity.debugStatus = item.debugStatus
-                entity.customVocabulary = item.customVocabulary
-                entity.audioFileName = item.audioFileName
-                entity.contextAppName = item.contextAppName
-                entity.contextBundleIdentifier = item.contextBundleIdentifier
-                entity.contextWindowTitle = item.contextWindowTitle
-                try saveContext()
-            } catch {
-                thrownError = error
-            }
+    private static func validateSensitiveText(in item: PipelineHistoryItem) throws {
+        if let selectedText = item.selectedText,
+           !ContextTextPolicy.isValidEditSelection(selectedText) {
+            throw PipelineHistoryStoreError.selectedTextTooLarge
         }
-        if let thrownError { throw thrownError }
+        if let capturedSelection = item.capturedSelection,
+           capturedSelection.utf8.count > ContextTextPolicy.contextSelectionMaximumUTF8Bytes {
+            throw PipelineHistoryStoreError.capturedSelectionTooLarge
+        }
     }
 
     private func saveContext() throws {
         guard container.viewContext.hasChanges else { return }
         do {
+            try failIfInjected(.save, operation: "save")
             try container.viewContext.save()
         } catch {
             container.viewContext.rollback()
-            throw error
+            throw typed(error, operation: "save")
         }
+    }
+
+    private func requireStore() throws {
+        guard isStoreLoaded else {
+            throw PipelineHistoryStoreError.storeUnavailable(
+                storeLoadError?.localizedDescription ?? "persistent store failed to load"
+            )
+        }
+    }
+
+    private func failIfInjected(_ operation: Operation, operation name: String) throws {
+        guard let error = failureProvider(operation) else { return }
+        throw PipelineHistoryStoreError.operationFailed(
+            operation: name,
+            message: error.localizedDescription
+        )
+    }
+
+    private func typed(_ error: Error, operation: String) -> Error {
+        if error is PipelineHistoryStoreError {
+            return error
+        }
+        return PipelineHistoryStoreError.operationFailed(
+            operation: operation,
+            message: error.localizedDescription
+        )
     }
 
     private func pipelineHistoryRequest() -> NSFetchRequest<PipelineHistoryEntry> {
@@ -255,14 +370,6 @@ final class PipelineHistoryStore {
 
         semaphore.wait()
         return capturedError
-    }
-
-    private static func destroySQLiteStoreFiles(at storeURL: URL) {
-        let basePath = storeURL.path
-        let fileManager = FileManager.default
-        for path in [basePath, basePath + "-wal", basePath + "-shm"] {
-            try? fileManager.removeItem(atPath: path)
-        }
     }
 
     private static func makeHistoryItem(from entity: PipelineHistoryEntry) -> PipelineHistoryItem {

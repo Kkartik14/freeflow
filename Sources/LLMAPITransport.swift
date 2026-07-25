@@ -1,17 +1,43 @@
 import Foundation
 
-enum LLMAPITransport {
-    private static func makeEphemeralSession(timeout: TimeInterval) -> URLSession {
+final class ProviderRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        let allowed = ProviderRedirectPolicy.allowsRedirect(
+            from: response.url ?? task.currentRequest?.url,
+            to: request.url
+        )
+        completionHandler(allowed ? request : nil)
+    }
+}
+
+enum ProviderURLSessionFactory {
+    static func makeEphemeralSession(timeout: TimeInterval) -> URLSession {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.urlCache = nil
+        configuration.timeoutIntervalForRequest = timeout
+        configuration.timeoutIntervalForResource = timeout
+        return URLSession(
+            configuration: configuration,
+            delegate: ProviderRedirectDelegate(),
+            delegateQueue: nil
+        )
+    }
+}
+
+enum LLMAPITransport {
+    private static func makeEphemeralSession(timeout: TimeInterval) -> URLSession {
         // URLSession's resource timeout is session-scoped, while each caller
         // already puts its configured timeout on the URLRequest. Keep both
         // session timers aligned with that request instead of applying one
         // global timeout to every provider and operation.
-        configuration.timeoutIntervalForRequest = timeout
-        configuration.timeoutIntervalForResource = timeout
-        return URLSession(configuration: configuration)
+        ProviderURLSessionFactory.makeEphemeralSession(timeout: timeout)
     }
 
     private static func timeout(for request: URLRequest) -> TimeInterval {

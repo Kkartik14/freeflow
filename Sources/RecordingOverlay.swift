@@ -76,6 +76,7 @@ final class RecordingOverlayManager {
     private var overlayWindow: NSPanel?
     private let overlayState = RecordingOverlayState()
     private var lockedOverlayWidth: CGFloat?
+    private var toastTimeoutGate = TransientPresentationGate()
 
     var onStopButtonPressed: (() -> Void)?
     var onUpdateOverlayPressed: (() -> Void)?
@@ -130,6 +131,7 @@ final class RecordingOverlayManager {
 
     func showInitializing(mode: RecordingTriggerMode = .hold, isCommandMode: Bool = false) {
         DispatchQueue.main.async {
+            self.resetTransientPayloads()
             self.lockedOverlayWidth = nil
             self.overlayState.recordingTriggerMode = mode
             self.overlayState.isCommandMode = isCommandMode
@@ -141,6 +143,7 @@ final class RecordingOverlayManager {
 
     func showRecording(mode: RecordingTriggerMode = .hold, isCommandMode: Bool = false) {
         DispatchQueue.main.async {
+            self.resetTransientPayloads()
             self.lockedOverlayWidth = nil
             self.overlayState.recordingTriggerMode = mode
             self.overlayState.isCommandMode = isCommandMode
@@ -152,6 +155,7 @@ final class RecordingOverlayManager {
 
     func transitionToRecording(mode: RecordingTriggerMode = .hold, isCommandMode: Bool = false) {
         DispatchQueue.main.async {
+            self.resetTransientPayloads()
             self.lockedOverlayWidth = nil
             self.overlayState.recordingTriggerMode = mode
             self.overlayState.isCommandMode = isCommandMode
@@ -175,12 +179,14 @@ final class RecordingOverlayManager {
 
     func showTranscribing() {
         DispatchQueue.main.async {
+            self.resetTransientPayloads()
             self.setTranscribingPhase()
         }
     }
 
     func showFailureIndicator() {
         DispatchQueue.main.async {
+            self.resetTransientPayloads()
             self.showFeedbackPanel()
         }
     }
@@ -203,7 +209,7 @@ final class RecordingOverlayManager {
             return String(message[..<cutoff]) + "…"
         }()
         DispatchQueue.main.async {
-            let toastID = UUID()
+            let toastID = self.toastTimeoutGate.begin()
             self.overlayState.errorMessage = truncated
             self.overlayState.toastID = toastID
             self.lockedOverlayWidth = nil
@@ -211,7 +217,8 @@ final class RecordingOverlayManager {
             self.showOverlayPanel(animatedResize: true)
             DispatchQueue.main.asyncAfter(deadline: .now() + 6.0) { [weak self] in
                 guard let self else { return }
-                guard self.overlayState.phase == .feedback,
+                guard self.toastTimeoutGate.consume(toastID),
+                      self.overlayState.phase == .feedback,
                       self.overlayState.errorMessage == truncated,
                       self.overlayState.toastID == toastID else {
                     return
@@ -225,6 +232,7 @@ final class RecordingOverlayManager {
 
     func showUpdateAvailable(version: String) {
         DispatchQueue.main.async {
+            self.resetTransientPayloads()
             self.lockedOverlayWidth = nil
             self.overlayState.isCommandMode = false
             self.overlayState.updateVersion = version
@@ -450,10 +458,18 @@ final class RecordingOverlayManager {
         showOverlayPanel(animatedResize: true)
     }
 
+    private func resetTransientPayloads() {
+        toastTimeoutGate.invalidate()
+        overlayState.errorMessage = nil
+        overlayState.toastID = nil
+        overlayState.updateVersion = ""
+    }
+
     private func dismissAll() {
+        resetTransientPayloads()
         lockedOverlayWidth = nil
         overlayState.isCommandMode = false
-        overlayState.updateVersion = ""
+        overlayState.audioLevel = 0
         if let panel = overlayWindow {
             panel.orderOut(nil)
             // orderOut alone leaves the panel retained in NSApp.windows with its

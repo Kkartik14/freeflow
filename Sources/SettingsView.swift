@@ -66,6 +66,11 @@ struct ProviderSettingsFields: View {
     private func commitAPIBaseURL() {
         let trimmed = apiBaseURLInput.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedBaseURL = trimmed.isEmpty ? AppState.defaultAPIBaseURL : trimmed
+        guard (try? ProviderEndpoint.parse(resolvedBaseURL, mode: appState.providerEndpointMode)) != nil else {
+            apiBaseURLInput = appState.apiBaseURL
+            appState.errorMessage = providerURLValidationMessage(name: "Provider URL")
+            return
+        }
         apiBaseURLInput = resolvedBaseURL
         appState.apiBaseURL = resolvedBaseURL
     }
@@ -138,6 +143,11 @@ struct ProviderSettingsFields: View {
 
     private func commitTranscriptionAPIURL() {
         let trimmed = transcriptionAPIURLInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.isEmpty || (try? ProviderEndpoint.parse(trimmed, mode: appState.providerEndpointMode)) != nil else {
+            transcriptionAPIURLInput = appState.transcriptionAPIURL
+            appState.errorMessage = providerURLValidationMessage(name: "Transcription URL")
+            return
+        }
         transcriptionAPIURLInput = trimmed
         guard appState.transcriptionAPIURL != trimmed else { return }
         appState.transcriptionAPIURL = trimmed
@@ -150,8 +160,25 @@ struct ProviderSettingsFields: View {
         appState.transcriptionAPIKey = trimmed
     }
 
+    private func providerURLValidationMessage(name: String) -> String {
+        if appState.allowLocalDevelopmentProviderEndpoints {
+            return "\(name) must use HTTPS, or HTTP with a loopback host such as localhost for local development. Embedded credentials and fragments are not allowed."
+        }
+        return "\(name) must be a valid HTTPS URL without embedded credentials or fragments."
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
+            Toggle(
+                "Allow HTTP for local development providers",
+                isOn: $appState.allowLocalDevelopmentProviderEndpoints
+            )
+            .toggleStyle(.switch)
+
+            Text("Only loopback addresses such as localhost, 127.0.0.1, and ::1 may use HTTP. Remote providers still require HTTPS.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
             Text("API Base URL")
                 .font(.caption.weight(.semibold))
 
@@ -826,7 +853,7 @@ struct GeneralSettingsView: View {
                         Text("Check for Updates Now")
                     }
                 }
-                .disabled(updateManager.isChecking || updateManager.updateStatus != .idle)
+                .disabled(updateManager.isChecking)
 
                 if let lastCheck = updateManager.lastCheckDate {
                     Text("Last checked: \(lastCheck.formatted(date: .abbreviated, time: .shortened))")
@@ -837,82 +864,24 @@ struct GeneralSettingsView: View {
 
             if updateManager.updateAvailable {
                 VStack(alignment: .leading, spacing: 8) {
-                    switch updateManager.updateStatus {
-                    case .downloading:
-                        HStack(spacing: 8) {
-                            Image(systemName: "arrow.down.circle.fill")
-                                .foregroundStyle(.blue)
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("Downloading update...")
-                                    .font(.caption.weight(.semibold))
-                                ProgressView(value: updateManager.downloadProgress ?? 0)
-                                    .progressViewStyle(.linear)
-                                if let progress = updateManager.downloadProgress {
-                                    Text("\(Int(progress * 100))%")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                            Spacer()
-                            Button("Cancel") {
-                                updateManager.cancelDownload()
-                            }
-                            .font(.caption)
+                    HStack(spacing: 8) {
+                        Image(systemName: "arrow.down.circle.fill")
+                            .foregroundStyle(.blue)
+                        Text(updateManager.latestReleaseVersion.isEmpty
+                            ? "A new version of \(AppName.displayName) is available!"
+                            : "\(AppName.displayName) v\(updateManager.latestReleaseVersion) is available!")
+                            .font(.caption.weight(.semibold))
+                        Spacer()
+                        Button("What's New") {
+                            updateManager.showReleaseNotes()
                         }
-
-                    case .installing:
-                        HStack(spacing: 8) {
-                            ProgressView()
-                                .controlSize(.small)
-                            Text("Installing update...")
-                                .font(.caption.weight(.semibold))
-                        }
-
-                    case .readyToRelaunch:
-                        HStack(spacing: 8) {
-                            ProgressView()
-                                .controlSize(.small)
-                            Text("Relaunching...")
-                                .font(.caption.weight(.semibold))
-                        }
-
-                    case .error(let message):
-                        HStack(spacing: 8) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.red)
-                            Text(message)
-                                .font(.caption)
-                                .foregroundStyle(.red)
-                            Spacer()
-                            Button("Retry") {
-                                updateManager.updateStatus = .idle
-                                if let release = updateManager.latestRelease {
-                                    updateManager.downloadAndInstall(release: release)
-                                }
+                        .font(.caption)
+                        Button("Open Release Page") {
+                            if let release = updateManager.latestRelease {
+                                updateManager.openReleasePage(release: release)
                             }
-                            .font(.caption)
                         }
-
-                    case .idle:
-                        HStack(spacing: 8) {
-                            Image(systemName: "arrow.down.circle.fill")
-                                .foregroundStyle(.blue)
-                            Text(updateManager.latestReleaseVersion.isEmpty
-                                ? "A new version of \(AppName.displayName) is available!"
-                                : "\(AppName.displayName) v\(updateManager.latestReleaseVersion) is available!")
-                                .font(.caption.weight(.semibold))
-                            Spacer()
-                            Button("What's New") {
-                                updateManager.showReleaseNotes()
-                            }
-                            .font(.caption)
-                            Button("Update Now") {
-                                if let release = updateManager.latestRelease {
-                                    updateManager.downloadAndInstall(release: release)
-                                }
-                            }
-                            .font(.caption)
-                        }
+                        .font(.caption)
                     }
                 }
                 .padding(10)
@@ -1037,7 +1006,8 @@ struct GeneralSettingsView: View {
         Task {
             let valid = await TranscriptionService.validateAPIKey(
                 key,
-                baseURL: baseURL.isEmpty ? AppState.defaultAPIBaseURL : baseURL
+                baseURL: baseURL.isEmpty ? AppState.defaultAPIBaseURL : baseURL,
+                allowLocalDevelopmentHTTP: appState.allowLocalDevelopmentProviderEndpoints
             )
             await MainActor.run {
                 isValidatingKey = false
@@ -1278,9 +1248,9 @@ struct GeneralSettingsView: View {
 
     private var clipboardSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Toggle("Preserve clipboard after paste", isOn: $appState.preserveClipboard)
+            Toggle("Preserve clipboard after delivery", isOn: $appState.preserveClipboard)
 
-            Text("\(AppName.displayName) will temporarily place the transcript on your clipboard to paste it, then restore whatever was there before. If you copy something else before the restore happens, \(AppName.displayName) leaves it alone.")
+            Text("Safe targeted insertion leaves your clipboard unchanged. When clipboard history is also enabled, \(AppName.displayName) publishes the transcript briefly, then restores your prior clipboard; a newer copy is never overwritten.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
@@ -1296,7 +1266,7 @@ struct GeneralSettingsView: View {
             Divider()
                 .padding(.vertical, 2)
 
-            Toggle("Say \"press enter\" to submit after paste", isOn: $appState.isPressEnterVoiceCommandEnabled)
+            Toggle("Say \"press enter\" to submit after insertion", isOn: $appState.isPressEnterVoiceCommandEnabled)
 
             Text("When the transcription ends with \"press enter\", \(AppName.displayName) removes those words before cleanup, pastes the remaining transcript, then presses Return.")
                 .font(.caption)
@@ -1356,7 +1326,7 @@ struct GeneralSettingsView: View {
 
             HStack(spacing: 8) {
                 Button("Preview") {
-                    let muted = SystemAudioStatus.isDefaultOutputMuted()
+                    let muted = SystemAudioStatus.defaultOutputMuteSnapshot()?.wasMuted ?? false
                     let volume = SystemAudioStatus.defaultOutputVolume()
                     withAnimation(.easeInOut(duration: 0.2)) {
                         showMutedHint = muted || (volume ?? 1) < 0.10
@@ -1750,7 +1720,8 @@ struct PromptsSettingsView: View {
             baseURL: appState.apiBaseURL,
             preferredModel: appState.postProcessingModel,
             preferredFallbackModel: appState.postProcessingFallbackModel,
-            instructionExecutionGuardEnabled: appState.instructionExecutionGuardEnabled
+            instructionExecutionGuardEnabled: appState.instructionExecutionGuardEnabled,
+            allowLocalDevelopmentHTTP: appState.allowLocalDevelopmentProviderEndpoints
         )
         let input = systemTestInput
         let customPrompt = appState.customSystemPrompt
@@ -2034,7 +2005,10 @@ struct RunLogView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Run Log")
                         .font(.headline)
-                    Text("Stored locally. Only the \(appState.maxPipelineHistoryCount) most recent runs are kept.")
+                    Text("Stored locally. The \(appState.maxPipelineHistoryCount) most recent runs may include raw and final text, captured context, prompts, screenshots, app/window details, and recording audio.")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                    Text("Deleting a run or clearing history also deletes its retained audio. Unlinked app-owned audio is quarantined for 7 days before verified deletion.")
                         .font(.caption)
                         .foregroundStyle(.tertiary)
                 }
@@ -2220,9 +2194,12 @@ struct RunLogEntryView: View {
 
                 VStack(alignment: .leading, spacing: 16) {
                     // Audio player
-                    if let audioFileName = item.audioFileName {
-                        let audioURL = AppState.audioStorageDirectory().appendingPathComponent(audioFileName)
-                        AudioPlayerView(audioURL: audioURL)
+                    if let audioFileName = item.audioFileName,
+                       RetainedAudioStore.isOwnedFileName(audioFileName) {
+                        AudioPlayerView(
+                            audioFileName: audioFileName,
+                            audioDirectory: AppState.audioStorageDirectory()
+                        )
                     } else {
                         HStack(spacing: 6) {
                             Image(systemName: "waveform.slash")
@@ -2527,7 +2504,8 @@ class AudioPlayerDelegate: NSObject, AVAudioPlayerDelegate {
 }
 
 struct AudioPlayerView: View {
-    let audioURL: URL
+    let audioFileName: String
+    let audioDirectory: URL
     @State private var player: AVAudioPlayer?
     @State private var delegate = AudioPlayerDelegate()
     @State private var isPlaying = false
@@ -2579,8 +2557,11 @@ struct AudioPlayerView: View {
     }
 
     private func loadDuration() {
-        guard FileManager.default.fileExists(atPath: audioURL.path) else { return }
-        if let p = try? AVAudioPlayer(contentsOf: audioURL) {
+        guard let audioData = try? RetainedAudioStore.read(
+            fileName: audioFileName,
+            from: audioDirectory
+        ) else { return }
+        if let p = try? AVAudioPlayer(data: audioData) {
             duration = p.duration
         }
     }
@@ -2589,9 +2570,12 @@ struct AudioPlayerView: View {
         if isPlaying {
             stopPlayback()
         } else {
-            guard FileManager.default.fileExists(atPath: audioURL.path) else { return }
             do {
-                let p = try AVAudioPlayer(contentsOf: audioURL)
+                let audioData = try RetainedAudioStore.read(
+                    fileName: audioFileName,
+                    from: audioDirectory
+                )
+                let p = try AVAudioPlayer(data: audioData)
                 delegate.onFinish = {
                     self.stopPlayback()
                 }

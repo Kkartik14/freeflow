@@ -1,19 +1,33 @@
+.DEFAULT_GOAL := build
+
 APP_NAME ?= FreeFlow Dev
 BUNDLE_ID ?= com.zachlatta.freeflow.dev
 BUILD_DIR = build
 APP_BUNDLE = $(BUILD_DIR)/$(APP_NAME).app
-CODESIGN_IDENTITY ?= FreeFlow Dev
+CODESIGN_IDENTITY ?= -
 CONTENTS = $(APP_BUNDLE)/Contents
 MACOS_DIR = $(CONTENTS)/MacOS
 empty :=
 space := $(empty) $(empty)
 APP_EXECUTABLE = $(MACOS_DIR)/$(APP_NAME)
 APP_EXECUTABLE_TARGET := $(subst $(space),\ ,$(APP_EXECUTABLE))
+BUILD_CONFIG_STAMP = $(BUILD_DIR)/.freeflow-build-config
 
 SOURCES = $(shell find Sources -name '*.swift' -type f | LC_ALL=C sort)
 TEST_RUNNER = $(BUILD_DIR)/FreeFlowTests
 RESOURCES = $(CONTENTS)/Resources
 ARCH ?= $(shell uname -m)
+SWIFT ?= xcrun --sdk macosx swift
+SWIFTC ?= xcrun --sdk macosx swiftc
+
+ifeq ($(origin DEVELOPER_DIR), undefined)
+SELECTED_DEVELOPER_DIR := $(shell xcode-select -p 2>/dev/null)
+ifneq ($(wildcard $(SELECTED_DEVELOPER_DIR)/usr/bin/xcodebuild),)
+export DEVELOPER_DIR := $(SELECTED_DEVELOPER_DIR)
+else ifneq ($(wildcard /Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild),)
+export DEVELOPER_DIR := /Applications/Xcode.app/Contents/Developer
+endif
+endif
 
 # Pick the icon source based on which bundle we are building. Dev builds get
 # a distinct hammer-on-waveform icon so a developer's dock shows at a glance
@@ -26,23 +40,56 @@ ICON_SOURCE = Resources/AppIcon-Source.png
 ICON_ICNS = Resources/AppIcon.icns
 endif
 
-.PHONY: all clean run icon dmg codesign-dmg notarize test
+.PHONY: all bootstrap build clean force run icon dmg codesign-dmg notarize test test-swift toolchain-info
+
+force:
+
+$(BUILD_CONFIG_STAMP): force
+	@mkdir -p "$(BUILD_DIR)"
+	@{ \
+		printf '%s\n' \
+			"APP_NAME=$(APP_NAME)" \
+			"BUNDLE_ID=$(BUNDLE_ID)" \
+			"ARCH=$(ARCH)" \
+			"CODESIGN_IDENTITY=$(CODESIGN_IDENTITY)" \
+			"DEVELOPER_DIR=$(DEVELOPER_DIR)"; \
+	} > "$@.tmp"
+	@if ! cmp -s "$@.tmp" "$@"; then \
+		mv "$@.tmp" "$@"; \
+	else \
+		rm "$@.tmp"; \
+	fi
+
+bootstrap:
+	@if [ -z "$(DEVELOPER_DIR)" ] || [ ! -x "$(DEVELOPER_DIR)/usr/bin/xcodebuild" ]; then \
+		echo "error: full Xcode is required. Install Xcode or set DEVELOPER_DIR to an Xcode Contents/Developer directory." >&2; \
+		exit 1; \
+	fi
+	@$(MAKE) --no-print-directory toolchain-info
+
+build: all
+
+toolchain-info:
+	@xcodebuild -version
+	@$(SWIFT) --version
+	@echo "macOS SDK: $$(xcrun --sdk macosx --show-sdk-path)"
 
 all: $(APP_EXECUTABLE_TARGET)
 
-$(APP_EXECUTABLE_TARGET): $(SOURCES) Info.plist $(ICON_ICNS)
+$(APP_EXECUTABLE_TARGET): $(SOURCES) Info.plist FreeFlow.entitlements Makefile $(ICON_ICNS) $(BUILD_CONFIG_STAMP)
+$(APP_EXECUTABLE_TARGET): | bootstrap
 	@mkdir -p "$(MACOS_DIR)" "$(RESOURCES)"
 ifeq ($(ARCH),universal)
-	swiftc \
+	$(SWIFTC) \
 		-parse-as-library \
 		-o "$(MACOS_DIR)/$(APP_NAME)-arm64" \
-		-sdk $(shell xcrun --show-sdk-path) \
+		-sdk "$$(xcrun --sdk macosx --show-sdk-path)" \
 		-target arm64-apple-macosx13.0 \
 		$(SOURCES)
-	swiftc \
+	$(SWIFTC) \
 		-parse-as-library \
 		-o "$(MACOS_DIR)/$(APP_NAME)-x86_64" \
-		-sdk $(shell xcrun --show-sdk-path) \
+		-sdk "$$(xcrun --sdk macosx --show-sdk-path)" \
 		-target x86_64-apple-macosx13.0 \
 		$(SOURCES)
 	lipo -create -output "$(MACOS_DIR)/$(APP_NAME)" \
@@ -50,10 +97,10 @@ ifeq ($(ARCH),universal)
 		"$(MACOS_DIR)/$(APP_NAME)-x86_64"
 	@rm "$(MACOS_DIR)/$(APP_NAME)-arm64" "$(MACOS_DIR)/$(APP_NAME)-x86_64"
 else
-	swiftc \
+	$(SWIFTC) \
 		-parse-as-library \
 		-o "$(MACOS_DIR)/$(APP_NAME)" \
-		-sdk $(shell xcrun --show-sdk-path) \
+		-sdk "$$(xcrun --sdk macosx --show-sdk-path)" \
 		-target $(ARCH)-apple-macosx13.0 \
 		$(SOURCES)
 endif
@@ -69,17 +116,28 @@ endif
 	@codesign --force --options runtime --sign "$(CODESIGN_IDENTITY)" --entitlements FreeFlow.entitlements "$(APP_BUNDLE)"
 	@echo "Built $(APP_BUNDLE)"
 
-test: $(TEST_RUNNER)
+test: test-swift
+
+test-swift: $(TEST_RUNNER) | bootstrap
+	@$(SWIFT) test --scratch-path "$(BUILD_DIR)/swiftpm"
 	@$(TEST_RUNNER)
 
-$(TEST_RUNNER): Sources/AppContextService.swift Sources/LLMAPITransport.swift Sources/ModelConfiguration.swift Tests/AppContextServiceTests.swift
+$(TEST_RUNNER): Sources/AppContextService.swift Sources/CharacterizationCore/ContextPrivacyPolicy.swift Sources/CharacterizationCore/RealtimeEndpoint.swift Sources/CharacterizationCore/RealtimeTranscriptionPolicy.swift Sources/LLMAPITransport.swift Sources/ModelConfiguration.swift Sources/RealtimeTranscriptionService.swift Tests/AppContextServiceTests.swift
+$(TEST_RUNNER): | bootstrap
 	@mkdir -p "$(BUILD_DIR)"
-	swiftc \
+	$(SWIFTC) \
 		-parse-as-library \
 		-o "$(TEST_RUNNER)" \
-		-sdk $(shell xcrun --show-sdk-path) \
+		-sdk "$$(xcrun --sdk macosx --show-sdk-path)" \
 		-target $(ARCH)-apple-macosx13.0 \
-		Sources/AppContextService.swift Sources/LLMAPITransport.swift Sources/ModelConfiguration.swift Tests/AppContextServiceTests.swift
+		Sources/AppContextService.swift \
+		Sources/CharacterizationCore/ContextPrivacyPolicy.swift \
+		Sources/CharacterizationCore/RealtimeEndpoint.swift \
+		Sources/CharacterizationCore/RealtimeTranscriptionPolicy.swift \
+		Sources/LLMAPITransport.swift \
+		Sources/ModelConfiguration.swift \
+		Sources/RealtimeTranscriptionService.swift \
+		Tests/AppContextServiceTests.swift
 
 icon: $(ICON_ICNS)
 

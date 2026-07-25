@@ -96,11 +96,13 @@ struct TestCaseExporter {
         // Audio
         var audioPath: String? = nil
         if let audioFileName = item.audioFileName {
-            let src = audioDirURL.appendingPathComponent(audioFileName)
-            guard fm.fileExists(atPath: src.path) else {
+            guard let audioData = try? RetainedAudioStore.read(
+                fileName: audioFileName,
+                from: audioDirURL
+            ) else {
                 throw ExportError.missingAudioFile(audioFileName)
             }
-            try fm.copyItem(at: src, to: tempDir.appendingPathComponent(audioFileName))
+            try audioData.write(to: tempDir.appendingPathComponent(audioFileName))
             audioPath = "./\(audioFileName)"
         }
 
