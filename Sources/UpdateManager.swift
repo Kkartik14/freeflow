@@ -45,9 +45,6 @@ private struct SemanticRelease {
 
 enum UpdateStatus: Equatable {
     case idle
-    case downloading
-    case installing
-    case readyToRelaunch
     case error(String)
 }
 
@@ -62,7 +59,6 @@ final class UpdateManager: ObservableObject {
     @Published var latestReleaseVersion: String = ""
     @Published var latestReleaseDate: String = ""
     @Published var isChecking = false
-    @Published var downloadProgress: Double?
     @Published var updateStatus: UpdateStatus = .idle
     @Published var lastCheckDate: Date? {
         didSet {
@@ -97,7 +93,6 @@ final class UpdateManager: ObservableObject {
     private let checkIntervalSeconds: TimeInterval = 7 * 24 * 60 * 60 // 7 days
     private let postTranscriptionReminderInterval: TimeInterval = 24 * 60 * 60 // 1 day
     private var periodicTimer: Timer?
-    private var activeDownloadTask: Task<Void, Never>?
 
     private init() {
         lastCheckDate = UserDefaults.standard.object(forKey: "updateLastCheckDate") as? Date
@@ -365,10 +360,10 @@ final class UpdateManager: ObservableObject {
         let alert = NSAlert()
         alert.messageText = "A New Version is Available"
         let versionText = latestReleaseVersion.isEmpty ? release.tagName : "v\(latestReleaseVersion)"
-        alert.informativeText = "\(AppName.displayName) \(versionText) was released \(latestReleaseDate).\n\nWould you like to download the update?"
+        alert.informativeText = "\(AppName.displayName) \(versionText) was released \(latestReleaseDate).\n\nOpen the release page to download and install it yourself."
         alert.alertStyle = .informational
         alert.icon = NSApp.applicationIconImage
-        alert.addButton(withTitle: "Download Update")
+        alert.addButton(withTitle: "Open Release Page")
         alert.addButton(withTitle: "What's New")
         alert.addButton(withTitle: "Remind Me Later")
         alert.addButton(withTitle: "Skip This Version")
@@ -376,7 +371,7 @@ final class UpdateManager: ObservableObject {
         let response = alert.runModal()
         switch response {
         case .alertFirstButtonReturn:
-            downloadAndInstall(release: release)
+            openReleasePage(release: release)
         case .alertSecondButtonReturn:
             showReleaseNotes(for: release)
             showUpdateAlert()
@@ -399,17 +394,17 @@ final class UpdateManager: ObservableObject {
         let alert = NSAlert()
         alert.messageText = "New Release Available"
         let versionText = latestReleaseVersion.isEmpty ? release.tagName : "v\(latestReleaseVersion)"
-        alert.informativeText = "\(AppName.displayName) \(versionText) was released \(ageText). It's very recent — you can download it now or wait a few days for stability.\n\nWould you like to download it?"
+        alert.informativeText = "\(AppName.displayName) \(versionText) was released \(ageText). It's very recent — you can install it now or wait a few days for stability.\n\nWould you like to open the release page?"
         alert.alertStyle = .informational
         alert.icon = NSApp.applicationIconImage
-        alert.addButton(withTitle: "Download Now")
+        alert.addButton(withTitle: "Open Release Page")
         alert.addButton(withTitle: "What's New")
         alert.addButton(withTitle: "Wait")
 
         let response = alert.runModal()
         switch response {
         case .alertFirstButtonReturn:
-            downloadAndInstall(release: release)
+            openReleasePage(release: release)
         case .alertSecondButtonReturn:
             showReleaseNotes(for: release)
             showRecentReleaseAlert(daysSincePublished: daysSincePublished)
@@ -615,227 +610,19 @@ final class UpdateManager: ObservableObject {
         alert.runModal()
     }
 
-    // MARK: - Download and Install
+    // MARK: - Manual update
 
-    func cancelDownload() {
-        activeDownloadTask?.cancel()
-        activeDownloadTask = nil
-        downloadProgress = nil
-        updateStatus = .idle
-    }
-
-    func downloadAndInstall(release: GitHubRelease) {
-        guard let dmgAsset = release.assets.first(where: { $0.name.hasSuffix(".dmg") }) else {
-            if let url = URL(string: release.htmlUrl) {
-                NSWorkspace.shared.open(url)
-            }
-            return
-        }
-
-        guard let downloadURL = URL(string: dmgAsset.browserDownloadUrl) else { return }
-
-        activeDownloadTask?.cancel()
-        activeDownloadTask = Task {
-            await performUpdate(downloadURL: downloadURL, expectedSize: dmgAsset.size)
-        }
-    }
-
-    private func performUpdate(downloadURL: URL, expectedSize: Int) async {
-        let fm = FileManager.default
-        let tempDir = fm.temporaryDirectory.appendingPathComponent("freeflow-update-\(UUID().uuidString)")
-
-        do {
-            try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
-        } catch {
-            updateStatus = .error("Failed to create temp directory: \(error.localizedDescription)")
-            return
-        }
-
-        let dmgPath = tempDir.appendingPathComponent("FreeFlow.dmg")
-
-        // MARK: Download phase
-        updateStatus = .downloading
-        downloadProgress = 0
-
-        do {
-            var request = URLRequest(url: downloadURL)
-            request.cachePolicy = .reloadIgnoringLocalCacheData
-
-            let (asyncBytes, response) = try await URLSession.shared.bytes(for: request)
-
-            let totalSize = (response as? HTTPURLResponse)
-                .flatMap { Int($0.value(forHTTPHeaderField: "Content-Length") ?? "") }
-                ?? expectedSize
-
-            let outputHandle = try FileHandle(forWritingTo: {
-                fm.createFile(atPath: dmgPath.path, contents: nil)
-                return dmgPath
-            }())
-
-            // Run the byte-iteration and file I/O off the main thread
-            let mgr = self
-            let downloadTask = Task.detached {
-                var receivedBytes = 0
-                let bufferSize = 65_536
-                var buffer = Data()
-                buffer.reserveCapacity(bufferSize)
-                var lastProgressUpdate = CFAbsoluteTimeGetCurrent()
-
-                for try await byte in asyncBytes {
-                    try Task.checkCancellation()
-                    buffer.append(byte)
-                    if buffer.count >= bufferSize {
-                        outputHandle.write(buffer)
-                        receivedBytes += buffer.count
-                        buffer.removeAll(keepingCapacity: true)
-
-                        // Throttle progress updates to ~30fps
-                        let now = CFAbsoluteTimeGetCurrent()
-                        if totalSize > 0 && (now - lastProgressUpdate) >= 0.033 {
-                            lastProgressUpdate = now
-                            let progress = Double(receivedBytes) / Double(totalSize)
-                            await MainActor.run {
-                                mgr.downloadProgress = progress
-                            }
-                        }
-                    }
-                }
-
-                // Write remaining bytes
-                if !buffer.isEmpty {
-                    outputHandle.write(buffer)
-                    receivedBytes += buffer.count
-                }
-                try outputHandle.close()
-            }
-
-            try await downloadTask.value
-            downloadProgress = 1.0
-
-        } catch is CancellationError {
-            try? fm.removeItem(at: tempDir)
-            return
-        } catch let error as URLError where error.code == .cancelled {
-            try? fm.removeItem(at: tempDir)
-            return
-        } catch {
-            updateStatus = .error("Download failed: \(error.localizedDescription)")
-            downloadProgress = nil
-            try? fm.removeItem(at: tempDir)
-            return
-        }
-
-        // MARK: Install phase - mount DMG, extract app
-        updateStatus = .installing
-        downloadProgress = nil
-
-        do {
-            let mountPoint = try await Task.detached {
-                try self.mountDMG(at: dmgPath)
-            }.value
-
-            defer {
-                // Always try to detach
-                let detach = Process()
-                detach.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
-                detach.arguments = ["detach", mountPoint, "-quiet"]
-                try? detach.run()
-                detach.waitUntilExit()
-            }
-
-            // Find the .app inside the mounted volume
-            let volumeURL = URL(fileURLWithPath: mountPoint)
-            let contents = try fm.contentsOfDirectory(at: volumeURL, includingPropertiesForKeys: nil)
-            guard let appBundle = contents.first(where: { $0.pathExtension == "app" }) else {
-                updateStatus = .error("No .app found in DMG.")
-                try? fm.removeItem(at: tempDir)
-                return
-            }
-
-            // Copy app to staging directory
-            let stagingDir = fm.temporaryDirectory.appendingPathComponent("freeflow-staged-\(UUID().uuidString)")
-            try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
-            let stagedApp = stagingDir.appendingPathComponent(appBundle.lastPathComponent)
-            try fm.copyItem(at: appBundle, to: stagedApp)
-
-            // Clean up DMG (detach happens in defer above, delete temp dir)
-            try? fm.removeItem(at: tempDir)
-
-            // MARK: Replace & relaunch
-            updateStatus = .readyToRelaunch
-            replaceAndRelaunch(stagedApp: stagedApp, stagingDir: stagingDir)
-
-        } catch {
-            updateStatus = .error("Install failed: \(error.localizedDescription)")
-            try? fm.removeItem(at: tempDir)
-        }
-    }
-
-    nonisolated private func mountDMG(at path: URL) throws -> String {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
-        process.arguments = ["attach", path.path, "-nobrowse", "-noverify", "-noautoopen", "-plist"]
-
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = Pipe()
-
-        try process.run()
-        process.waitUntilExit()
-
-        guard process.terminationStatus == 0 else {
-            throw NSError(domain: "UpdateManager", code: 1, userInfo: [
-                NSLocalizedDescriptionKey: "hdiutil attach failed with exit code \(process.terminationStatus)"
-            ])
-        }
-
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-
-        // Parse the plist output to find mount point
-        guard let plist = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
-              let entities = plist["system-entities"] as? [[String: Any]] else {
-            throw NSError(domain: "UpdateManager", code: 2, userInfo: [
-                NSLocalizedDescriptionKey: "Could not parse hdiutil output"
-            ])
-        }
-
-        // Find the mount point from the entities
-        for entity in entities {
-            if let mountPoint = entity["mount-point"] as? String {
-                return mountPoint
-            }
-        }
-
-        throw NSError(domain: "UpdateManager", code: 3, userInfo: [
-            NSLocalizedDescriptionKey: "No mount point found in hdiutil output"
-        ])
-    }
-
-    private func replaceAndRelaunch(stagedApp: URL, stagingDir: URL) {
-        let currentAppPath = Bundle.main.bundlePath
-        let pid = String(ProcessInfo.processInfo.processIdentifier)
-        let backupPath = currentAppPath + ".bak"
-
-        // Use an argument array instead of string interpolation into a shell
-        // script to avoid injection. Move old app to backup first so a failed
-        // mv doesn't leave the user with no app.
-        let script = """
-        while kill -0 "$1" 2>/dev/null; do sleep 0.2; done
-        mv "$2" "$5" && mv "$3" "$2" && open "$2" && rm -rf "$4" "$5" \
-            || { mv "$5" "$2" 2>/dev/null; exit 1; }
-        """
-
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/bash")
-        process.arguments = ["-c", script, "--",
-                             pid,                // $1
-                             currentAppPath,     // $2
-                             stagedApp.path,      // $3
-                             stagingDir.path,     // $4
-                             backupPath]          // $5
-        try? process.run()
-
-        // Quit the current app
-        NSApp.terminate(nil)
+    /// Opens the release page so the user installs the update themselves.
+    ///
+    /// The previous implementation downloaded the first `.dmg` in the release, checked no
+    /// HTTP status, content length, hash, bundle identifier, version, signature, signer, or
+    /// notarization, mounted it with `hdiutil -noverify`, and replaced the running
+    /// application. That artifact-trust boundary is Milestone 12 work and cannot be
+    /// specified until the update repository, release channel, signed-manifest trust root,
+    /// key rotation policy, and rollback floor are frozen. Until then this app performs no
+    /// self-replacement. See `local/research/decision-gate-a.md`.
+    func openReleasePage(release: GitHubRelease) {
+        guard let url = URL(string: release.htmlUrl) else { return }
+        NSWorkspace.shared.open(url)
     }
 }

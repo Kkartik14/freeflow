@@ -865,44 +865,6 @@ struct GeneralSettingsView: View {
             if updateManager.updateAvailable {
                 VStack(alignment: .leading, spacing: 8) {
                     switch updateManager.updateStatus {
-                    case .downloading:
-                        HStack(spacing: 8) {
-                            Image(systemName: "arrow.down.circle.fill")
-                                .foregroundStyle(.blue)
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("Downloading update...")
-                                    .font(.caption.weight(.semibold))
-                                ProgressView(value: updateManager.downloadProgress ?? 0)
-                                    .progressViewStyle(.linear)
-                                if let progress = updateManager.downloadProgress {
-                                    Text("\(Int(progress * 100))%")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                            Spacer()
-                            Button("Cancel") {
-                                updateManager.cancelDownload()
-                            }
-                            .font(.caption)
-                        }
-
-                    case .installing:
-                        HStack(spacing: 8) {
-                            ProgressView()
-                                .controlSize(.small)
-                            Text("Installing update...")
-                                .font(.caption.weight(.semibold))
-                        }
-
-                    case .readyToRelaunch:
-                        HStack(spacing: 8) {
-                            ProgressView()
-                                .controlSize(.small)
-                            Text("Relaunching...")
-                                .font(.caption.weight(.semibold))
-                        }
-
                     case .error(let message):
                         HStack(spacing: 8) {
                             Image(systemName: "exclamationmark.triangle.fill")
@@ -913,8 +875,8 @@ struct GeneralSettingsView: View {
                             Spacer()
                             Button("Retry") {
                                 updateManager.updateStatus = .idle
-                                if let release = updateManager.latestRelease {
-                                    updateManager.downloadAndInstall(release: release)
+                                Task {
+                                    await updateManager.checkForUpdates(userInitiated: true)
                                 }
                             }
                             .font(.caption)
@@ -933,9 +895,9 @@ struct GeneralSettingsView: View {
                                 updateManager.showReleaseNotes()
                             }
                             .font(.caption)
-                            Button("Update Now") {
+                            Button("Open Release Page") {
                                 if let release = updateManager.latestRelease {
-                                    updateManager.downloadAndInstall(release: release)
+                                    updateManager.openReleasePage(release: release)
                                 }
                             }
                             .font(.caption)
