@@ -43,11 +43,6 @@ private struct SemanticRelease {
 
 // MARK: - Update Status
 
-enum UpdateStatus: Equatable {
-    case idle
-    case error(String)
-}
-
 // MARK: - Update Manager
 
 @MainActor
@@ -59,7 +54,6 @@ final class UpdateManager: ObservableObject {
     @Published var latestReleaseVersion: String = ""
     @Published var latestReleaseDate: String = ""
     @Published var isChecking = false
-    @Published var updateStatus: UpdateStatus = .idle
     @Published var lastCheckDate: Date? {
         didSet {
             if let date = lastCheckDate {
@@ -321,7 +315,6 @@ final class UpdateManager: ObservableObject {
     func shouldShowPostTranscriptionReminder() -> Bool {
         guard updateAvailable,
               let release = latestRelease,
-              updateStatus == .idle,
               skippedVersion != release.tagName else {
             return false
         }

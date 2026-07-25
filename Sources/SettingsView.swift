@@ -853,7 +853,7 @@ struct GeneralSettingsView: View {
                         Text("Check for Updates Now")
                     }
                 }
-                .disabled(updateManager.isChecking || updateManager.updateStatus != .idle)
+                .disabled(updateManager.isChecking)
 
                 if let lastCheck = updateManager.lastCheckDate {
                     Text("Last checked: \(lastCheck.formatted(date: .abbreviated, time: .shortened))")
@@ -864,44 +864,24 @@ struct GeneralSettingsView: View {
 
             if updateManager.updateAvailable {
                 VStack(alignment: .leading, spacing: 8) {
-                    switch updateManager.updateStatus {
-                    case .error(let message):
-                        HStack(spacing: 8) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.red)
-                            Text(message)
-                                .font(.caption)
-                                .foregroundStyle(.red)
-                            Spacer()
-                            Button("Retry") {
-                                updateManager.updateStatus = .idle
-                                Task {
-                                    await updateManager.checkForUpdates(userInitiated: true)
-                                }
-                            }
-                            .font(.caption)
+                    HStack(spacing: 8) {
+                        Image(systemName: "arrow.down.circle.fill")
+                            .foregroundStyle(.blue)
+                        Text(updateManager.latestReleaseVersion.isEmpty
+                            ? "A new version of \(AppName.displayName) is available!"
+                            : "\(AppName.displayName) v\(updateManager.latestReleaseVersion) is available!")
+                            .font(.caption.weight(.semibold))
+                        Spacer()
+                        Button("What's New") {
+                            updateManager.showReleaseNotes()
                         }
-
-                    case .idle:
-                        HStack(spacing: 8) {
-                            Image(systemName: "arrow.down.circle.fill")
-                                .foregroundStyle(.blue)
-                            Text(updateManager.latestReleaseVersion.isEmpty
-                                ? "A new version of \(AppName.displayName) is available!"
-                                : "\(AppName.displayName) v\(updateManager.latestReleaseVersion) is available!")
-                                .font(.caption.weight(.semibold))
-                            Spacer()
-                            Button("What's New") {
-                                updateManager.showReleaseNotes()
+                        .font(.caption)
+                        Button("Open Release Page") {
+                            if let release = updateManager.latestRelease {
+                                updateManager.openReleasePage(release: release)
                             }
-                            .font(.caption)
-                            Button("Open Release Page") {
-                                if let release = updateManager.latestRelease {
-                                    updateManager.openReleasePage(release: release)
-                                }
-                            }
-                            .font(.caption)
                         }
+                        .font(.caption)
                     }
                 }
                 .padding(10)
