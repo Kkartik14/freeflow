@@ -102,7 +102,7 @@ struct CredentialMigrator {
             }
         }
 
-        var migratedFromPlaintext: Set<String> = []
+        var plaintextAccountsToErase: Set<String> = []
 
         for account in accounts {
             let destinationValue: String?
@@ -159,7 +159,7 @@ struct CredentialMigrator {
             // cleanup that failed on an earlier launch is retried rather than leaving a
             // cleartext secret on disk forever.
             if plaintextIsUsable, plaintextValues[account] != nil {
-                migratedFromPlaintext.insert(account)
+                plaintextAccountsToErase.insert(account)
             }
 
             if legacyValue != nil {
@@ -171,9 +171,9 @@ struct CredentialMigrator {
             }
         }
 
-        if let plaintextFile, plaintextIsUsable, !migratedFromPlaintext.isEmpty {
+        if let plaintextFile, plaintextIsUsable, !plaintextAccountsToErase.isEmpty {
             do {
-                try plaintextFile.removeAccounts(migratedFromPlaintext)
+                try plaintextFile.removeAccounts(plaintextAccountsToErase)
             } catch {
                 report.residualSourceFailures.append(error.localizedDescription)
             }
